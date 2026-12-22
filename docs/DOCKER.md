@@ -237,7 +237,7 @@ docker inspect -f '{{json .State.Health}}' openmail | head -c 600
 
 | 部署方式 | 升级命令 | 说明 |
 | --- | --- | --- |
-| 源码构建（方式 A） | `git pull && docker compose up -d --build` | 会重新构建镜像；升级前建议备份 `./data` `./files` |
+| 源码构建（方式 A） | `git pull --ff-only && docker compose up -d --build` | 会重新构建镜像；升级前建议备份 `./data` `./files` |
 | 预构建镜像（方式 B） | `docker compose pull && docker compose up -d` | 拉取新 `latest`/指定 tag 后重建容器 |
 | 指定版本 / 回退 | `OPENMAIL_IMAGE=chenyutech/openmail:latest docker compose up -d` | 用 semver 或 `sha-xxxx` 标签固定版本（GHCR 地址同理） |
 

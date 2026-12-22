@@ -504,7 +504,8 @@ async function updateView(el) {
     try {
       info = await API.get('/admin/update' + (force ? '?refresh=1' : ''));
       status.textContent = info.error || t(info.applying ? 'update.running' : info.dirty ? 'update.dirty' : info.available ? 'update.available' : 'update.current');
-      detail.textContent = [info.current?.slice(0, 12), info.latest && '→ ' + info.latest.slice(0, 12), info.checkedAt && fmtFull(info.checkedAt)].filter(Boolean).join('  ');
+      const dirtyHint = info.dirtyFiles?.length ? ` · ${info.dirtyFiles.slice(0, 5).join(', ')}${info.dirtyFiles.length > 5 ? ` (+${info.dirtyFiles.length - 5})` : ''}` : '';
+      detail.textContent = [info.current?.slice(0, 12), info.latest && '→ ' + info.latest.slice(0, 12), info.checkedAt && fmtFull(info.checkedAt)].filter(Boolean).join('  ') + dirtyHint;
       apply.disabled = !!(info.applying || !info.available || info.dirty || info.error);
       if (info.applying || (info.docker && force)) setTimeout(() => { if (status.isConnected) refresh(); }, 4500);
     } catch (e) { status.textContent = e.message; }

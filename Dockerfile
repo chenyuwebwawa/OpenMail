@@ -13,9 +13,9 @@ LABEL org.opencontainers.image.title="OpenMail" \
 
 WORKDIR /app
 
-# 依赖先行，利用 Docker 层缓存
+# 依赖先行，利用 Docker 层缓存（零原生依赖，跳过生命周期脚本加速 arm64 QEMU 构建）
 COPY package.json package-lock.json* ./
-RUN npm ci --omit=dev --no-audit --no-fund || npm install --omit=dev --no-audit --no-fund
+RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund || npm install --omit=dev --ignore-scripts --no-audit --no-fund
 
 COPY server ./server
 COPY public ./public

@@ -13,6 +13,9 @@
 #    bash scripts/baota-adapt.sh --keep-mailbox   # 不动宝塔邮局，OpenMail 用开发端口
 # =============================================================
 set -euo pipefail
+export GIT_TERMINAL_PROMPT=0
+export GIT_MERGE_AUTOEDIT=no
+export GIT_EDITOR=:
 
 c_info() { echo -e "\033[1;34m[INFO]\033[0m $*"; }
 c_ok()   { echo -e "\033[1;32m[ OK ]\033[0m $*"; }

@@ -15,6 +15,9 @@
 #    5. 打印管理员账号与后续步骤（DNS / 面板 / 语言包）
 # =============================================================
 set -euo pipefail
+export GIT_TERMINAL_PROMPT=0
+export GIT_MERGE_AUTOEDIT=no
+export GIT_EDITOR=:
 
 REPO_URL="${REPO_URL:-https://github.com/chenyuwebwawa/OpenMail.git}"
 INSTALL_DIR="/opt/openmail"
@@ -89,11 +92,121 @@ fi
 
 # ---------- 3. 源码 ----------
 if [[ -d "${INSTALL_DIR}/.git" ]]; then
-  c_info "已存在目录，执行 git pull 更新…"
-  git -C "${INSTALL_DIR}" pull --ff-only || true
+  c_info "已存在目录，安全更新源码（非交互，保护运行数据）…"
+  git -C "${INSTALL_DIR}" -c safe.directory="${INSTALL_DIR}" config core.filemode false || true
+  git -C "${INSTALL_DIR}" -c safe.directory="${INSTALL_DIR}" config pull.ff only || true
+  node --input-type=module - "${INSTALL_DIR}" "${BRANCH}" <<'NODE' || c_warn "源码未自动更新，将继续使用现有代码"
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+
+const [root, branch] = process.argv.slice(2);
+const BUILTIN_LOCALES = new Set(['public/locales/en.json', 'public/locales/zh.json']);
+const LEGACY_COMMIT = /^(?:runtime data snapshot\b|Merge (?:branch|remote-tracking branch) ['"]?(?:refs\/remotes\/)?(?:origin\/)?main['"]?(?:\s|$))/i;
+const PROTECTED = ['data', 'files', '.env', 'node_modules', '.openmail-backups'];
+const isProtected = f => !!f && (PROTECTED.some(d => f === d || f.startsWith(d + '/')) || f.startsWith('.openmail-stage-'));
+const isLocale = f => /^public\/locales\/[^/]+\.json$/.test(f) && !BUILTIN_LOCALES.has(f);
+const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', GIT_EDITOR: ':', GIT_MERGE_AUTOEDIT: 'no' };
+const gitRaw = (...args) => execFileSync('git', ['-c', `safe.directory=${root}`, '-c', 'core.filemode=false', ...args], { cwd: root, env, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
+const git = (...args) => gitRaw(...args).trim();
+
+function parseStatusZ(raw) {
+  const out = [];
+  const parts = raw.split('\0');
+  for (let i = 0; i < parts.length; i++) {
+    const e = parts[i];
+    if (e.length < 4) continue;
+    const xy = e.slice(0, 2);
+    out.push({ xy, file: e.slice(3) });
+    if (/[RC]/.test(xy)) i++;
+  }
+  return out;
+}
+
+function parseRawDiffZ(raw) {
+  const out = [];
+  const parts = raw.split('\0');
+  for (let i = 0; i < parts.length; i++) {
+    const m = parts[i];
+    if (!m.startsWith(':')) continue;
+    const f = m.slice(1).split(' ');
+    const file = parts[++i];
+    if (f.length < 5 || !file) continue;
+    if (/^[RC]/.test(f[4])) i++;
+    out.push({ oldSha: f[2], newSha: f[3], status: f[4], file });
+  }
+  return out;
+}
+
+const excludes = [...PROTECTED.map(d => `:(exclude)${d}`), ':(exclude).openmail-stage-*'];
+const entries = parseStatusZ(gitRaw('status', '--porcelain=v1', '-z', '--', '.', ...excludes));
+const hasPkgJson = entries.some(e => e.file === 'package.json');
+const lockDrifted = !hasPkgJson && entries.some(e => e.file === 'package-lock.json' && e.xy === ' M');
+const dirty = entries.map(e => e.file).filter(f => !isProtected(f) && !isLocale(f) && !(lockDrifted && f === 'package-lock.json'));
+if (dirty.length) {
+  console.error('检测到本地源码修改，已跳过自动更新:', dirty.slice(0, 5).join(', '));
+  process.exit(1);
+}
+
+git('fetch', '--no-tags', 'origin', `refs/heads/${branch}`);
+const current = git('rev-parse', 'HEAD');
+const expected = git('rev-parse', 'FETCH_HEAD');
+if (current === expected) {
+  if (lockDrifted) git('checkout', '--', 'package-lock.json');
+  console.log(`源码已是最新: ${current.slice(0, 12)}`);
+  process.exit(0);
+}
+
+let fastForward = true;
+try { git('merge-base', '--is-ancestor', current, expected); }
+catch { fastForward = false; }
+
+if (fastForward) {
+  const changed = gitRaw('diff', '--no-renames', '--name-only', '-z', current, expected).split('\0').filter(Boolean);
+  if (changed.some(isProtected)) {
+    console.error('更新涉及运行目录或配置文件，已跳过自动更新');
+    process.exit(1);
+  }
+  if (lockDrifted) git('checkout', '--', 'package-lock.json');
+  git('merge', '--ff-only', expected);
+  console.log(`源码已快进更新: ${current.slice(0, 12)} → ${expected.slice(0, 12)}`);
+} else {
+  const base = git('merge-base', current, expected);
+  const subjects = gitRaw('log', '--format=%s', `${expected}..${current}`).split(/\r?\n/).filter(Boolean);
+  if (!subjects.length || !subjects.every(s => LEGACY_COMMIT.test(s))) {
+    console.error('分支包含自定义本地提交，已跳过自动更新');
+    process.exit(1);
+  }
+  const userChanged = parseRawDiffZ(gitRaw('diff', '--no-renames', '--raw', '-z', base, current))
+    .filter(e => !(e.status === 'M' && e.oldSha === e.newSha))
+    .map(e => e.file)
+    .filter(f => !isProtected(f) && !isLocale(f) && f !== 'package-lock.json');
+  if (userChanged.length) {
+    console.error('分支包含本地源码改动，已跳过自动更新:', userChanged.slice(0, 5).join(', '));
+    process.exit(1);
+  }
+  const upstreamChanged = gitRaw('diff', '--no-renames', '--name-only', '-z', base, expected).split('\0').filter(Boolean);
+  if (upstreamChanged.some(isProtected)) {
+    console.error('更新涉及运行目录或配置文件，已跳过自动更新');
+    process.exit(1);
+  }
+  const deletedUpstream = gitRaw('diff', '--no-renames', '--diff-filter=D', '--name-only', '-z', base, expected)
+    .split('\0').filter(f => f && !isProtected(f) && !isLocale(f));
+  git('reset', '--mixed', expected);
+  const toSync = gitRaw('diff', '--no-renames', '--name-only', '-z')
+    .split('\0').filter(f => f && !isProtected(f) && !isLocale(f));
+  for (let i = 0; i < toSync.length; i += 100) {
+    git('checkout', expected, '--', ...toSync.slice(i, i + 100));
+  }
+  for (const file of deletedUpstream) fs.rmSync(path.join(root, file), { force: true });
+  console.log(`已安全对齐旧快照分支并更新源码: ${current.slice(0, 12)} → ${expected.slice(0, 12)}`);
+}
+NODE
 else
   c_info "克隆源码到 ${INSTALL_DIR} …"
   git clone --depth 1 -b "${BRANCH}" "${REPO_URL}" "${INSTALL_DIR}"
+  git -C "${INSTALL_DIR}" config core.filemode false || true
+  git -C "${INSTALL_DIR}" config pull.ff only || true
 fi
 cd "${INSTALL_DIR}"
 
@@ -105,8 +218,16 @@ fi
 chown -R "${SERVICE_USER}:${SERVICE_USER}" "${INSTALL_DIR}"
 
 # ---------- 5. 依赖 + .env ----------
+run_as_service() {
+  if command -v runuser >/dev/null 2>&1; then
+    runuser -u "${SERVICE_USER}" -- "$@"
+  else
+    sudo -u "${SERVICE_USER}" "$@"
+  fi
+}
+
 c_info "安装 npm 依赖（跳过开发依赖）…"
-sudo -u "${SERVICE_USER}" npm ci --omit=dev --no-audit --no-fund >/dev/null
+run_as_service npm ci --omit=dev --ignore-scripts --no-audit --no-fund >/dev/null
 
 if [[ ! -f .env ]]; then
   c_info "生成 .env …"
@@ -175,7 +296,7 @@ fi
 
 # ---------- 8. 语言包 ----------
 c_info "安装全部界面语言包（10 种语言）…"
-sudo -u "${SERVICE_USER}" node scripts/install-langpacks.mjs --all || c_warn "语言包安装失败，可稍后手动执行 node scripts/install-langpacks.mjs --all"
+run_as_service node scripts/install-langpacks.mjs --all || c_warn "语言包安装失败，可稍后手动执行 node scripts/install-langpacks.mjs --all"
 
 # ---------- 9. 输出 ----------
 ADMIN_CREDS=$(grep -oP '(?<=密码: ).*' "${INSTALL_DIR}/data/admin-credentials.txt" 2>/dev/null || echo "见 ${INSTALL_DIR}/data/admin-credentials.txt")

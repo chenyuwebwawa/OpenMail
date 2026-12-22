@@ -327,7 +327,108 @@ test('仅管理员可发起更新，临时 Git 仓库保留本机数据并拦截
   await commit('data/sample', 'remote data');
   await assert.rejects(installSource(root, (await checkSource(root)).latest), /运行目录/);
   fs.writeFileSync(path.join(root, 'app.js'), 'user change');
-  await assert.rejects(installSource(root, (await checkSource(root)).latest), /未提交/);
+  const dirtyInfo = await checkSource(root);
+  assert.equal(dirtyInfo.dirty, true);
+  assert.deepEqual(dirtyInfo.dirtyFiles, ['app.js']);
+  await assert.rejects(installSource(root, dirtyInfo.latest), /未提交.*app\.js/);
+});
+
+test('更新自动兼容旧快照分叉与 lockfile 漂移，绝不丢失运行数据且拒绝真实源码分叉', async () => {
+  const { checkSource, installSource, command } = await import('../server/update.js');
+  const upstream = path.join(dir, 'origin-legacy');
+  const root = path.join(dir, 'working-legacy');
+  const ugit = (...args) => command(upstream, 'git', args);
+  const wgit = (...args) => command(root, 'git', args);
+  fs.mkdirSync(upstream);
+  await ugit('init', '-b', 'main');
+  await ugit('config', 'user.email', 'test@example.invalid');
+  await ugit('config', 'user.name', 'Test');
+  const ucommit = async (files, msg) => {
+    for (const [f, v] of Object.entries(files)) {
+      const full = path.join(upstream, f);
+      if (v === null) {
+        fs.rmSync(full, { force: true });
+        await ugit('rm', f);
+      } else {
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, v);
+        await ugit('add', '-f', f);
+      }
+    }
+    await ugit('commit', '-m', msg);
+  };
+  const pkg = JSON.stringify({ name: 'test-legacy', version: '1.0.0' });
+  const lock1 = JSON.stringify({ name: 'test-legacy', version: '1.0.0', lockfileVersion: 3, packages: { '': { name: 'test-legacy', version: '1.0.0' } } });
+  const lock2 = JSON.stringify({ name: 'test-legacy', version: '1.1.0', lockfileVersion: 3, packages: { '': { name: 'test-legacy', version: '1.1.0' } } });
+  await ucommit({
+    '.gitignore': 'data/\nfiles/\n.env\nnode_modules/\npublic/locales/*.json\n!public/locales/en.json\n!public/locales/zh.json\n',
+    'data/sample': 'seed-db',
+    'public/locales/en.json': '{"hi":"hi"}',
+    'app.js': 'v1',
+    'obsolete.js': 'old',
+    'package.json': pkg,
+    'package-lock.json': lock1,
+  }, 'initial');
+
+  await ugit('clone', upstream, root);
+  await wgit('config', 'user.email', 'srv@example.invalid');
+  await wgit('config', 'user.name', 'Server');
+
+  // 模拟旧版 update.sh：本地运行数据、.env、语言包与 drifted package-lock.json 被提交进分支并产生合并提交
+  fs.writeFileSync(path.join(root, '.env'), 'OM_SECRET=keep-me\n');
+  fs.writeFileSync(path.join(root, 'data/sample'), 'live-prod-db');
+  fs.mkdirSync(path.join(root, 'files/1'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'files/1/att.txt'), 'user-attachment');
+  fs.writeFileSync(path.join(root, 'public/locales/fr.json'), '{"hi":"bonjour"}');
+  fs.writeFileSync(path.join(root, 'package-lock.json'), lock1 + '\n');
+  await wgit('add', '-f', '.env', 'data/sample', 'files/1/att.txt', 'public/locales/fr.json', 'package-lock.json');
+  await wgit('commit', '-m', 'runtime data snapshot 2026-08-29 14:35:00');
+
+  // 上游推进到 v1.1.0（含新文件、修改与删除）
+  await ucommit({ 'app.js': 'v2', 'package-lock.json': lock2 }, 'release v1.1.0');
+  // 模拟旧版 update.sh 执行 git pull --no-rebase -X ours 留下的合并提交，随后 npm install 再次改写 package-lock.json
+  await wgit('pull', '--no-rebase', '--no-edit', '-X', 'ours', 'origin', 'main');
+  fs.writeFileSync(path.join(root, 'package-lock.json'), '{"drifted":true}\n');
+  fs.writeFileSync(path.join(root, 'public/locales/fr.json'), '{"hi":"salut"}');
+
+  // 上游再发布一次更新（改 app.js、增 added.js、删 obsolete.js）
+  await ucommit({ 'app.js': 'v3', 'added.js': 'new-file', 'obsolete.js': null }, 'release v1.1.1');
+
+  const checked = await checkSource(root);
+  assert.equal(checked.available, true);
+  assert.equal(checked.dirty, false);
+  assert.equal(checked.lockfileDrifted, true);
+
+  // 编辑内置 en.json 仍会被拦截，恢复后放行
+  fs.writeFileSync(path.join(root, 'public/locales/en.json'), '{"hi":"edited"}');
+  assert.equal((await checkSource(root)).dirty, true);
+  await wgit('checkout', '--', 'public/locales/en.json');
+
+  // 执行更新：应自动对齐旧分叉，保留所有运行数据并更新源码
+  fs.mkdirSync(path.join(root, 'node_modules'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'node_modules/stale'), 'old');
+  await installSource(root, checked.latest);
+  assert.equal(await wgit('rev-parse', 'HEAD'), checked.latest);
+  assert.equal(fs.readFileSync(path.join(root, 'app.js'), 'utf8'), 'v3');
+  assert.equal(fs.readFileSync(path.join(root, 'added.js'), 'utf8'), 'new-file');
+  assert.ok(!fs.existsSync(path.join(root, 'obsolete.js')));
+  assert.equal(fs.readFileSync(path.join(root, '.env'), 'utf8'), 'OM_SECRET=keep-me\n');
+  assert.equal(fs.readFileSync(path.join(root, 'data/sample'), 'utf8'), 'live-prod-db');
+  assert.equal(fs.readFileSync(path.join(root, 'files/1/att.txt'), 'utf8'), 'user-attachment');
+  assert.equal(fs.readFileSync(path.join(root, 'public/locales/fr.json'), 'utf8'), '{"hi":"salut"}');
+  assert.ok(!fs.existsSync(path.join(root, 'node_modules/stale')));
+  assert.equal(await wgit('config', '--get', 'pull.ff'), 'only');
+  assert.equal(await wgit('config', '--get', 'core.filemode'), 'false');
+  const after = await checkSource(root);
+  assert.equal(after.available, false);
+  assert.equal(after.dirty, false);
+
+  // 真实的用户自定义本地提交必须继续拦截，不能静默覆盖
+  fs.writeFileSync(path.join(root, 'app.js'), 'custom-fork');
+  await wgit('add', 'app.js');
+  await wgit('commit', '-m', 'feat: my local fork');
+  await ucommit({ 'app.js': 'v4' }, 'release v1.1.2');
+  await assert.rejects(installSource(root, (await checkSource(root)).latest), /分叉/);
 });
 
 test('Docker 更新核对镜像摘要，拉取结果变更时停止重建（模拟命令）', async () => {

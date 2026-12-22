@@ -31,10 +31,10 @@ permissions:
   contents: read
   packages: write
 
-# 同一 ref 的构建串行化，新提交取消旧构建
+# 同一 ref 的构建串行化；仅 PR 取消旧构建，main / 标签发布排队执行避免中途取消
 concurrency:
-  group: docker-${{ github.ref }}
-  cancel-in-progress: true
+  group: docker-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # ---------------------------------------------------------------------------
@@ -43,15 +43,16 @@ jobs:
   build:
     name: Build (validation)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Build image (no push)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: ./Dockerfile
@@ -59,48 +60,78 @@ jobs:
           push: false
           load: false
           tags: local/openmail:ci
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=amd64
+          cache-to: type=gha,mode=max,scope=amd64
 
   # ---------------------------------------------------------------------------
   # publish：仅在 main / v* 标签 / 手动触发时执行；PR 不发布
+  # 单次多架构构建同时推送 GHCR 与（可选）Docker Hub，避免重复构建与缓存争抢
   # ---------------------------------------------------------------------------
   publish:
     name: Publish
     needs: build
     if: ${{ github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      # GHCR 镜像名必须全小写（GitHub 用户名/组织名可能含大写），不能用 github.repository_owner 原样拼接
-      - name: Compute GHCR image name (lowercase)
+      # GHCR 镜像名必须全小写（GitHub 用户名/组织名可能含大写），同时探测可选的 Docker Hub 凭据
+      - name: Compute target registries
+        id: target
         shell: bash
-        run: echo "GHCR_IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/openmail" >> "$GITHUB_ENV"
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          GHCR_IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/openmail"
+          {
+            echo "images<<EOF"
+            echo "${GHCR_IMAGE}"
+            if [ -n "$DOCKERHUB_USERNAME" ] && [ -n "$DOCKERHUB_TOKEN" ]; then
+              echo "docker.io/${DOCKERHUB_USERNAME}/openmail"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+          if [ -n "$DOCKERHUB_USERNAME" ] && [ -n "$DOCKERHUB_TOKEN" ]; then
+            echo "hub_enabled=true" >> "$GITHUB_OUTPUT"
+            echo "Docker Hub 凭据已配置：单次构建同时推送 ${GHCR_IMAGE} 与 docker.io/${DOCKERHUB_USERNAME}/openmail"
+          else
+            echo "hub_enabled=false" >> "$GITHUB_OUTPUT"
+            echo "未配置 Docker Hub 凭据：仅推送 ${GHCR_IMAGE}"
+          fi
 
       # arm64 构建需要 QEMU 模拟
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@v4
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Log in to Docker Hub (optional)
+        if: steps.target.outputs.hub_enabled == 'true'
+        uses: docker/login-action@v4
+        with:
+          registry: docker.io
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
       # 生成标签与 OCI 标签：
       #   main 分支 → latest + sha-<短提交>
       #   v1.2.3 标签 → 1.2.3、1.2、v1.2.3、sha-<短提交>
-      - name: Extract metadata for GHCR
+      - name: Extract metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
-          images: ${{ env.GHCR_IMAGE }}
+          images: ${{ steps.target.outputs.images }}
           tags: |
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
             type=sha,format=short
@@ -109,8 +140,8 @@ jobs:
             type=ref,event=branch
             type=ref,event=tag
 
-      - name: Build and push to GHCR (linux/amd64, linux/arm64)
-        uses: docker/build-push-action@v6
+      - name: Build and push multi-arch image (linux/amd64, linux/arm64)
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: ./Dockerfile
@@ -118,66 +149,13 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      # -----------------------------------------------------------------------
-      # 可选的 Docker Hub 发布：探测两个 Secret 是否都存在，存在才执行后续步骤
-      # -----------------------------------------------------------------------
-      - name: Detect Docker Hub credentials (optional)
-        id: hub
-        shell: bash
-        env:
-          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-        run: |
-          if [ -n "$DOCKERHUB_USERNAME" ] && [ -n "$DOCKERHUB_TOKEN" ]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-            echo "Docker Hub 凭据已配置：将额外推送 docker.io/${DOCKERHUB_USERNAME}/openmail"
-          else
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "未配置 Docker Hub 凭据：跳过 Docker Hub 推送（仅发布 GHCR）"
-          fi
-
-      - name: Log in to Docker Hub (optional)
-        if: steps.hub.outputs.enabled == 'true'
-        uses: docker/login-action@v3
-        with:
-          registry: docker.io
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Extract metadata for Docker Hub (optional)
-        if: steps.hub.outputs.enabled == 'true'
-        id: hubmeta
-        uses: docker/metadata-action@v5
-        with:
-          images: docker.io/${{ secrets.DOCKERHUB_USERNAME }}/openmail
-          tags: |
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
-            type=sha,format=short
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=ref,event=branch
-            type=ref,event=tag
-
-      - name: Build and push to Docker Hub (optional)
-        if: steps.hub.outputs.enabled == 'true'
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: ./Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.hubmeta.outputs.tags }}
-          labels: ${{ steps.hubmeta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=multiarch
+          cache-to: type=gha,mode=max,scope=multiarch
 
       # 可选：确保 Docker Hub 仓库可被匿名拉取（Public），并实测 manifest 可访问。
       # 该步骤失败不会让构建变红（continue-on-error），只会给出警告与操作提示。
       - name: Verify Docker Hub image is publicly pullable (optional)
-        if: steps.hub.outputs.enabled == 'true'
+        if: steps.target.outputs.hub_enabled == 'true'
         continue-on-error: true
         shell: bash
         env:
@@ -196,12 +174,16 @@ jobs:
           else
             echo "::warning::无法通过 Docker Hub API 登录（PAT 权限不足？），若仓库为 Private 请手动设为 Public"
           fi
+          CHECK_TAG="latest"
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            CHECK_TAG="${GITHUB_REF_NAME}"
+          fi
           TOKEN=$(curl -fsS "https://auth.docker.io/token?service=registry.docker.io&scope=repository:${DH_USER}/openmail:pull" \
             | jq -r '.token // empty')
           if curl -fsS -o /dev/null -H "Authorization: Bearer ${TOKEN}" \
             -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json" \
-            "https://registry-1.docker.io/v2/${DH_USER}/openmail/manifests/latest"; then
-            echo "✅ 匿名拉取验证通过：docker pull ${DH_USER}/openmail:latest"
+            "https://registry-1.docker.io/v2/${DH_USER}/openmail/manifests/${CHECK_TAG}"; then
+            echo "✅ 匿名拉取验证通过：docker pull ${DH_USER}/openmail:${CHECK_TAG}"
           else
             echo "::warning::镜像已推送，但匿名拉取失败，请把 Docker Hub 仓库 ${DH_USER}/openmail 的可见性改为 Public"
           fi

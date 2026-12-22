@@ -162,7 +162,7 @@ docker compose up -d
 
 > **镜像拉不到？** 镜像由 GitHub Actions 构建并发布到 **GHCR**，同时在仓库配置了 `DOCKERHUB_USERNAME` + `DOCKERHUB_TOKEN` 两个 Secret 时（本仓库已配置）发布到 **Docker Hub**：`docker.io/chenyutech/openmail`（Public、多架构、可匿名拉取）。刚 fork 的仓库可能还没发布包：请改用方式 A，或在仓库 **Actions → Docker Image → Run workflow** 手动发布一次；GHCR 若要匿名拉取，需在仓库 Packages → Package settings 中把包可见性设为 Public。
 >
-> **健康检查：** 镜像每 30 秒探测公开路由 `GET /`（返回 HTTP 200），应用启动后 `docker compose ps` 会显示 `healthy`。**升级：** 预构建镜像用 `docker compose pull && docker compose up -d`；源码构建用 `git pull && docker compose up -d --build`（源码安装请用 `scripts/update.sh`）。
+> **健康检查：** 镜像每 30 秒探测公开路由 `GET /`（返回 HTTP 200），应用启动后 `docker compose ps` 会显示 `healthy`。**升级：** 预构建镜像用 `docker compose pull && docker compose up -d`；源码构建用 `git pull --ff-only && docker compose up -d --build`（源码安装请用 `scripts/update.sh`）。
 >
 > 完整 Docker 指南（GHCR / Docker Hub 发布、端口与防火墙、反代 TLS、备份、多架构与故障排查）：**[docs/DOCKER.md](docs/DOCKER.md)**。
 

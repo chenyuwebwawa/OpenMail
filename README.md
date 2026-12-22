@@ -165,7 +165,7 @@ docker compose up -d
 
 > **Image not available?** Images are built by GitHub Actions and published to **GHCR**, and — when the repo secrets `DOCKERHUB_USERNAME` + `DOCKERHUB_TOKEN` are configured (as they are for this repository) — to **Docker Hub** as `docker.io/chenyutech/openmail` (public, multi-arch, anonymous pull). On a brand-new fork the packages may not exist yet: use Option A, or run **Actions → Docker Image → Run workflow** once; for anonymous GHCR pulls, set the package visibility to Public under repo → Packages → Package settings.
 >
-> **Healthcheck:** the image probes the public route `GET /` (HTTP 200) every 30 s, so `docker compose ps` shows `healthy` once the app is up. **Upgrades:** `docker compose pull && docker compose up -d` for the prebuilt image, or `git pull && docker compose up -d --build` for source builds (source installs use `scripts/update.sh` instead).
+> **Healthcheck:** the image probes the public route `GET /` (HTTP 200) every 30 s, so `docker compose ps` shows `healthy` once the app is up. **Upgrades:** `docker compose pull && docker compose up -d` for the prebuilt image, or `git pull --ff-only && docker compose up -d --build` for source builds (source installs use `scripts/update.sh` instead).
 >
 > Full Docker guide — GHCR/Docker Hub publishing, ports & firewall, reverse-proxy TLS, backups, multi-arch and troubleshooting: **[docs/DOCKER.md](docs/DOCKER.md)**.
 
