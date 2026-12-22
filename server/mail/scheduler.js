@@ -3,7 +3,7 @@ import nodemailer from 'nodemailer';
 import dns from 'node:dns';
 import fs from 'node:fs';
 import { sweepSpool } from './spool.js';
-import { cleanAttachments } from './storage.js';
+import { cleanAttachments, purgeExpiredAttachments } from './storage.js';
 import { q, now, audit } from '../db.js';
 import { config } from '../config.js';
 import { scheduledDue } from './mailstore.js';
@@ -127,11 +127,13 @@ export function startScheduler() {
   if (started) return;
   started = true;
   setInterval(() => cleanAttachments().catch(e => console.warn('[storage]', e.message)), 5 * 60_000).unref();
+  setInterval(() => purgeExpiredAttachments().catch(e => console.warn('[storage]', e.message)), 15 * 60_000).unref();
   setInterval(() => sweepSpool().catch(e => console.warn('[spool]', e.message)), 30 * 60 * 1000).unref();
   setInterval(() => { processScheduledSends().catch(e => console.error('[scheduler]', e.message)); }, 10 * 1000);
   setInterval(() => { processOutboundQueue().catch(e => console.error('[scheduler]', e.message)); }, 45 * 1000);
   // 启动即跑一次
   setTimeout(() => processScheduledSends().catch(() => {}), 3000);
   setTimeout(() => processOutboundQueue().catch(() => {}), 5000);
+  setTimeout(() => purgeExpiredAttachments().catch(e => console.warn('[storage]', e.message)), 10000).unref();
   console.log('[scheduler] 定时任务已启动（定时发送 / 站外投递重试）');
 }

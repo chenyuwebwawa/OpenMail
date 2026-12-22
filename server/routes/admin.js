@@ -2,6 +2,7 @@
 import { Router } from 'express';
 import path from 'node:path';
 import fs from 'node:fs';
+import { pipeline } from 'node:stream/promises';
 import dns from 'node:dns';
 import net from 'node:net';
 import bcrypt from 'bcryptjs';
@@ -9,7 +10,11 @@ import { db, q, now, audit, getSetting, setSetting } from '../db.js';
 import { config, ensureDirs } from '../config.js';
 import { requireAuth, revokeUserSessions } from '../util/auth.js';
 import { generateDkimKeys, randomToken } from '../util/crypto.js';
-import { currentStorage, storageConfig, saveStorage, testStorage } from '../mail/storage.js';
+import {
+  currentStorage, storageConfig, saveStorage, testStorage, attachmentStream,
+  attachmentRetentionDays, setAttachmentRetentionDays, attachmentStats,
+  listAllAttachments, deleteAttachmentsByIds, purgeExpiredAttachments,
+} from '../mail/storage.js';
 import { checkUpdates, requestUpdate } from '../update.js';
 import { smtpMaxBytes, MiB, defaultQuotaMB, validQuota } from '../mail/limits.js';
 import { sendMessage } from '../mail/outbound.js';
@@ -372,8 +377,10 @@ router.post('/admin/update', async (req, res) => {
   } catch (e) { res.status(409).json({ error: e.code ? '无法提交更新请求' : e.message }); }
 });
 
-// ---------- 附件存储 ----------
-router.get('/admin/storage', (req, res) => res.json(currentStorage()));
+// ---------- 附件存储与全局附件管理 ----------
+router.get('/admin/storage', (req, res) => {
+  res.json({ ...currentStorage(), retentionDays: attachmentRetentionDays(), stats: attachmentStats() });
+});
 
 router.post('/admin/storage/test', async (req, res) => {
   let p;
@@ -392,8 +399,82 @@ router.put('/admin/storage', (req, res) => {
     const p = storageConfig(req.body);
     saveStorage(p);
     audit(req.user.id, req.user.address, 'admin.storage', p.type);
-    res.json(currentStorage());
+    res.json({ ...currentStorage(), retentionDays: attachmentRetentionDays(), stats: attachmentStats() });
   } catch (e) { res.status(400).json({ error: e.message }); }
+});
+
+router.put('/admin/storage/retention', (req, res) => {
+  try {
+    const days = setAttachmentRetentionDays(req.body?.retentionDays);
+    audit(req.user.id, req.user.address, 'admin.storage_retention', days === 0 ? '永久保存' : `${days} 天后自动删除`);
+    res.json({ ok: true, retentionDays: days, stats: attachmentStats() });
+  } catch (e) { res.status(400).json({ error: e.message }); }
+});
+
+router.post('/admin/storage/purge-expired', async (req, res) => {
+  try {
+    const result = await purgeExpiredAttachments();
+    audit(req.user.id, req.user.address, 'admin.storage_purge', `手动清理过期附件 ${result.purged} 个 (${result.freedBytes} B)`);
+    res.json({ ok: true, ...result, stats: attachmentStats() });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+router.get('/admin/attachments', (req, res) => {
+  const { page = '1', pageSize = '30', q: term = '', location = 'all', expired = '0' } = req.query;
+  res.json(listAllAttachments({
+    page: parseInt(page, 10) || 1,
+    pageSize: parseInt(pageSize, 10) || 30,
+    q: String(term || ''),
+    location: String(location || 'all'),
+    expiredOnly: expired === '1',
+  }));
+});
+
+for (const mode of ['download', 'preview']) {
+  router.get('/admin/attachments/:id/' + mode, async (req, res) => {
+    const a = q.get('SELECT * FROM attachments WHERE id = ?', Number(req.params.id));
+    if (!a) return res.status(404).json({ error: '附件不存在或已过期清理' });
+    const ct = String(a.content_type || 'application/octet-stream').toLowerCase();
+    const isRaster = /^image\/(png|gif|jpe?g|webp|avif)$/i.test(ct);
+    const isPdf = ct === 'application/pdf';
+    const isTextLike = /^(text\/|application\/(json|xml|javascript)|message\/rfc822)/i.test(ct)
+      || /\.(txt|log|csv|json|xml|md|eml|ics|vcf|yml|yaml|conf|ini)$/i.test(a.filename);
+    try {
+      const stream = await attachmentStream(a.path);
+      if (mode === 'preview' && (isRaster || isPdf || isTextLike)) {
+        res.setHeader('Content-Type', isRaster || isPdf ? ct : 'text/plain; charset=utf-8');
+        res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(a.filename)}`);
+        res.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox");
+      } else {
+        res.setHeader('Content-Type', 'application/octet-stream');
+        res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(a.filename)}`);
+      }
+      res.setHeader('Content-Length', a.size);
+      res.setHeader('Cache-Control', 'private, no-store');
+      await pipeline(stream, res);
+    } catch {
+      if (!res.headersSent && !res.destroyed) res.status(502).json({ error: '附件读取失败' });
+    }
+  });
+}
+
+router.delete('/admin/attachments/:id', async (req, res) => {
+  try {
+    const resDel = await deleteAttachmentsByIds([Number(req.params.id)]);
+    if (!resDel.deleted) return res.status(404).json({ error: '附件不存在' });
+    audit(req.user.id, req.user.address, 'admin.attachment_delete', `删除附件 #${req.params.id} (${resDel.filenames.join(', ')})`);
+    res.json({ ok: true, ...resDel, stats: attachmentStats() });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+router.post('/admin/attachments/batch-delete', async (req, res) => {
+  try {
+    const ids = Array.isArray(req.body?.ids) ? req.body.ids : [];
+    if (!ids.length) return res.status(400).json({ error: '请选择要删除的附件' });
+    const resDel = await deleteAttachmentsByIds(ids);
+    audit(req.user.id, req.user.address, 'admin.attachment_batch_delete', `批量删除 ${resDel.deleted} 个附件 (${resDel.freedBytes} B)`);
+    res.json({ ok: true, ...resDel, stats: attachmentStats() });
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // ---------- 系统设置 ----------

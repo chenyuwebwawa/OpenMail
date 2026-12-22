@@ -534,10 +534,16 @@ async function updateView(el) {
 
 async function storageView(el) {
   const cfg = await API.get('/admin/storage');
+  const st = cfg.stats || {};
+  const PRESET_DAYS = [0, 7, 30, 90, 180, 365];
+  const curDays = Number(cfg.retentionDays || 0);
+  const isCustomDays = curDays > 0 && !PRESET_DAYS.includes(curDays);
+
   const field = (key, label, initial = '', type = 'text') => `<div class="field">
     <label for="storage-${key}">${t('storage.' + label)}</label>
     <input class="input" id="storage-${key}" name="${key}" type="${type}" value="${esc(initial)}" autocomplete="${type === 'password' ? 'new-password' : 'off'}">
   </div>`;
+
   el.innerHTML = `<div class="card">
     <div class="card-head"><h3>${t('storage.title')}</h3><span class="badge badge-blue">${cfg.type === 'local' ? t('storage.local') : cfg.type.toUpperCase()}</span></div>
     <form class="card-body" id="storage-form">
@@ -560,8 +566,66 @@ async function storageView(el) {
         <span role="status"></span>
       </div>
     </form>
+  </div>
+
+  <div class="card" style="margin-top:16px">
+    <div class="card-head">
+      <h3>${icon('clock')} ${t('storage.retention_title')}</h3>
+      <span class="badge ${curDays === 0 ? 'badge-green' : 'badge-amber'}" id="ret-badge">${curDays === 0 ? t('storage.att_forever') : t('storage.retention_days_opt', { d: curDays })}</span>
+    </div>
+    <div class="card-body">
+      <p class="field-hint" style="margin:0 0 12px">${t('storage.retention_desc')}</p>
+      <div class="form-row">
+        <div class="field" style="flex:1">
+          <label for="ret-preset">${t('storage.retention_policy')}</label>
+          <select class="input" id="ret-preset">
+            <option value="0" ${curDays === 0 ? 'selected' : ''}>${t('storage.retention_forever')}</option>
+            ${[7, 30, 90, 180, 365].map(d => `<option value="${d}" ${curDays === d ? 'selected' : ''}>${t('storage.retention_days_opt', { d })}</option>`).join('')}
+            <option value="custom" ${isCustomDays ? 'selected' : ''}>${t('storage.retention_custom')}</option>
+          </select>
+        </div>
+        <div class="field" id="ret-custom-wrap" style="width:200px;${isCustomDays ? '' : 'display:none'}">
+          <label for="ret-custom">${t('storage.retention_custom_label')}</label>
+          <input class="input" id="ret-custom" type="number" min="1" max="36500" step="1" value="${isCustomDays ? curDays : 30}">
+        </div>
+      </div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+        <button class="btn btn-primary" type="button" id="ret-save">${t('sys.save')}</button>
+        <button class="btn btn-danger" type="button" id="ret-purge">${icon('trash')} ${t('storage.purge_now')}${st.expiredCount ? ` (${st.expiredCount})` : ''}</button>
+        <span id="ret-status" style="font-size:12.5px;color:var(--text-3)"></span>
+      </div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-top:16px">
+    <div class="card-head">
+      <h3>${icon('paperclip')} ${t('storage.att_title')}</h3>
+      <div style="display:flex;gap:8px;align-items:center">
+        <button class="btn btn-sm btn-danger" type="button" id="att-batch-del" disabled>${icon('trash')} ${t('storage.att_batch_del')}</button>
+        <button class="btn btn-sm" type="button" id="att-refresh">${icon('refresh')}</button>
+      </div>
+    </div>
+    <div class="card-body">
+      <div class="stat-grid" id="att-stats" style="margin-bottom:14px">
+        <div class="stat-card"><div class="label">${t('storage.att_total')}</div><div class="value" id="as-total">${st.totalCount || 0}</div><div class="hint" id="as-expired">${st.expiredCount ? `${t('storage.att_expired')}: ${st.expiredCount}` : ''}</div></div>
+        <div class="stat-card"><div class="label">${t('storage.att_size')}</div><div class="value" id="as-bytes">${fmtBytes(st.totalBytes || 0)}</div></div>
+        <div class="stat-card"><div class="label">${t('storage.att_local')}</div><div class="value" id="as-local">${st.localCount || 0}</div><div class="hint" id="as-local-b">${fmtBytes(st.localBytes || 0)}</div></div>
+        <div class="stat-card"><div class="label">${t('storage.att_remote')}</div><div class="value" id="as-remote">${st.remoteCount || 0}</div><div class="hint" id="as-remote-b">${fmtBytes(st.remoteBytes || 0)}</div></div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;align-items:center">
+        <input class="input" id="att-q" style="flex:1;min-width:200px" placeholder="${esc(t('storage.att_search'))}">
+        <select class="input" id="att-loc" style="width:140px">
+          <option value="all">${t('storage.att_loc_all')}</option>
+          <option value="local">${t('storage.att_loc_local')}</option>
+          <option value="remote">${t('storage.att_loc_remote')}</option>
+        </select>
+        <label class="scope-chip" style="margin:0"><input type="checkbox" id="att-exp"> ${t('storage.att_only_expired')}</label>
+      </div>
+      <div id="att-table-box"><div class="spinner"></div></div>
+    </div>
   </div>`;
-  const form = el.querySelector('form');
+
+  const form = el.querySelector('#storage-form');
   const inputs = form.elements;
   const status = form.querySelector('[role="status"]');
   function display() {
@@ -597,6 +661,229 @@ async function storageView(el) {
   }
   form.onsubmit = e => { e.preventDefault(); save(false); };
   form.querySelector('#storage-test').onclick = () => save(true);
+
+  // ---- 附件过期策略 ----
+  const retPreset = el.querySelector('#ret-preset');
+  const retCustomWrap = el.querySelector('#ret-custom-wrap');
+  const retCustom = el.querySelector('#ret-custom');
+  const retBadge = el.querySelector('#ret-badge');
+  const retPurge = el.querySelector('#ret-purge');
+  retPreset.addEventListener('change', () => {
+    retCustomWrap.style.display = retPreset.value === 'custom' ? '' : 'none';
+  });
+
+  function updateStats(s) {
+    if (!s) return;
+    el.querySelector('#as-total').textContent = s.totalCount || 0;
+    el.querySelector('#as-bytes').textContent = fmtBytes(s.totalBytes || 0);
+    el.querySelector('#as-local').textContent = s.localCount || 0;
+    el.querySelector('#as-local-b').textContent = fmtBytes(s.localBytes || 0);
+    el.querySelector('#as-remote').textContent = s.remoteCount || 0;
+    el.querySelector('#as-remote-b').textContent = fmtBytes(s.remoteBytes || 0);
+    el.querySelector('#as-expired').textContent = s.expiredCount ? `${t('storage.att_expired')}: ${s.expiredCount}` : '';
+    retPurge.innerHTML = `${icon('trash')} ${t('storage.purge_now')}${s.expiredCount ? ` (${s.expiredCount})` : ''}`;
+    const d = Number(s.retentionDays || 0);
+    retBadge.className = `badge ${d === 0 ? 'badge-green' : 'badge-amber'}`;
+    retBadge.textContent = d === 0 ? t('storage.att_forever') : t('storage.retention_days_opt', { d });
+  }
+
+  el.querySelector('#ret-save').addEventListener('click', async () => {
+    const days = retPreset.value === 'custom' ? parseInt(retCustom.value, 10) : parseInt(retPreset.value, 10);
+    try {
+      const r = await API.put('/admin/storage/retention', { retentionDays: days });
+      updateStats(r.stats);
+      toast(t('storage.retention_saved'), 'ok');
+      loadAttachments();
+    } catch (e) { toast(e.message, 'err'); }
+  });
+
+  retPurge.addEventListener('click', async () => {
+    if (!confirm(t('storage.purge_confirm'))) return;
+    retPurge.disabled = true;
+    try {
+      const r = await API.post('/admin/storage/purge-expired');
+      updateStats(r.stats);
+      toast(r.purged ? t('storage.purge_done', { n: r.purged, size: fmtBytes(r.freedBytes) }) : t('storage.purge_none'), 'ok');
+      loadAttachments();
+    } catch (e) { toast(e.message, 'err'); }
+    finally { retPurge.disabled = false; }
+  });
+
+  // ---- 服务器全局附件列表 / 预览 / 删除 ----
+  const attState = { page: 1, selected: new Set(), items: [] };
+  const attQ = el.querySelector('#att-q');
+  const attLoc = el.querySelector('#att-loc');
+  const attExp = el.querySelector('#att-exp');
+  const batchBtn = el.querySelector('#att-batch-del');
+  const tableBox = el.querySelector('#att-table-box');
+
+  function syncBatchBtn() {
+    batchBtn.disabled = attState.selected.size === 0;
+    batchBtn.innerHTML = `${icon('trash')} ${t('storage.att_batch_del')}${attState.selected.size ? ` (${attState.selected.size})` : ''}`;
+  }
+
+  function expiryBadge(a) {
+    if (!a.expires_at) return `<span class="badge badge-green">${t('storage.att_forever')}</span>`;
+    if (a.is_expired) return `<span class="badge badge-red">${t('storage.att_expired')}</span>`;
+    const leftDays = Math.ceil((a.expires_at - Date.now()) / 86400_000);
+    return `<span class="badge badge-amber" title="${esc(fmtFull(a.expires_at))}">${leftDays <= 1 ? t('storage.att_left_soon') : t('storage.att_left_days', { d: leftDays })}</span>`;
+  }
+
+  async function previewAttachment(a) {
+    const ct = String(a.content_type || '').toLowerCase();
+    const isRaster = /^image\/(png|gif|jpe?g|webp|avif)$/i.test(ct);
+    const isPdf = ct === 'application/pdf';
+    const isTextLike = /^(text\/|application\/(json|xml|javascript)|message\/rfc822)/i.test(ct)
+      || /\.(txt|log|csv|json|xml|md|eml|ics|vcf|yml|yaml|conf|ini)$/i.test(a.filename);
+    const previewUrl = `/api/admin/attachments/${a.id}/preview`;
+    const dlUrl = `/api/admin/attachments/${a.id}/download`;
+
+    let bodyHtml = `<div class="att-preview-box">${t('storage.att_preview_unsupported')}</div>`;
+    if (isRaster) {
+      bodyHtml = `<div class="att-preview-box"><img src="${previewUrl}" alt="${esc(a.filename)}"></div>`;
+    } else if (isPdf) {
+      bodyHtml = `<div class="att-preview-box"><iframe src="${previewUrl}" title="${esc(a.filename)}"></iframe></div>`;
+    } else if (isTextLike) {
+      bodyHtml = `<div class="att-preview-box"><pre id="att-pv-text">${t('update.checking')}</pre></div>`;
+    }
+
+    const dlg = modal({
+      title: `${t('storage.att_preview_title')} — ${a.filename}`,
+      wide: true,
+      body: `
+        <div style="font-size:12.5px;color:var(--text-2);margin-bottom:12px;display:flex;gap:14px;flex-wrap:wrap">
+          <span><b>${t('storage.att_owner')}:</b> ${esc(a.user_address || '-')}</span>
+          <span><b>${t('storage.att_size_col')}:</b> ${fmtBytes(a.size)}</span>
+          <span><b>MIME:</b> ${esc(a.content_type)}</span>
+          <span><b>${t('storage.att_created')}:</b> ${fmtFull(a.created_at)}</span>
+        </div>
+        ${bodyHtml}`,
+      footer: `
+        <a class="btn" href="${dlUrl}">${icon('download')} ${t('storage.att_download')}</a>
+        <button class="btn btn-primary" data-close>${t('dom.close')}</button>`,
+    });
+
+    if (isTextLike) {
+      try {
+        const res = await fetch(previewUrl, { headers: API.token ? { Authorization: `Bearer ${API.token}` } : {} });
+        const txt = await res.text();
+        const pre = dlg.el.querySelector('#att-pv-text');
+        if (pre) pre.textContent = txt.length > 200_000 ? txt.slice(0, 200_000) + '\n…' : txt;
+      } catch (e) {
+        const pre = dlg.el.querySelector('#att-pv-text');
+        if (pre) pre.textContent = e.message;
+      }
+    }
+  }
+
+  async function loadAttachments() {
+    if (!tableBox.isConnected) return;
+    const qs = new URLSearchParams({
+      page: String(attState.page),
+      pageSize: '25',
+      q: attQ.value.trim(),
+      location: attLoc.value,
+      expired: attExp.checked ? '1' : '0',
+    });
+    try {
+      const r = await API.get('/admin/attachments?' + qs);
+      if (!tableBox.isConnected) return;
+      attState.items = r.attachments || [];
+      attState.selected = new Set([...attState.selected].filter(id => attState.items.some(a => a.id === id)));
+      updateStats(r.stats);
+      syncBatchBtn();
+      const pages = Math.max(1, Math.ceil((r.total || 0) / (r.pageSize || 25)));
+      tableBox.innerHTML = attState.items.length ? `
+        <div class="table-wrap"><table class="table">
+          <thead><tr>
+            <th style="width:28px"><input type="checkbox" id="att-sel-all"></th>
+            <th>${t('storage.att_filename')}</th>
+            <th>${t('storage.att_owner')}</th>
+            <th>${t('storage.att_subject')}</th>
+            <th>${t('storage.att_size_col')}</th>
+            <th>${t('storage.att_storage_col')}</th>
+            <th>${t('storage.att_created')}</th>
+            <th>${t('storage.att_expiry')}</th>
+            <th></th>
+          </tr></thead>
+          <tbody>${attState.items.map(a => `
+            <tr>
+              <td><input type="checkbox" data-att-chk="${a.id}" ${attState.selected.has(a.id) ? 'checked' : ''}></td>
+              <td style="max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(a.filename)} (${esc(a.content_type)})">
+                <b>${esc(a.filename)}</b>${a.is_inline ? ' <span class="badge">inline</span>' : ''}
+              </td>
+              <td style="font-size:12.5px">${esc(a.user_address || '-')}</td>
+              <td style="max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12.5px;color:var(--text-2)" title="${esc(a.subject)}">${esc(a.subject || '-')}</td>
+              <td style="white-space:nowrap">${fmtBytes(a.size)}</td>
+              <td><span class="badge ${a.storage === 'local' ? '' : 'badge-blue'}">${a.storage === 'local' ? t('storage.local') : esc(a.storage.toUpperCase())}</span></td>
+              <td style="font-size:12px;white-space:nowrap">${fmtFull(a.created_at)}</td>
+              <td style="white-space:nowrap">${expiryBadge(a)}</td>
+              <td style="white-space:nowrap">
+                <button class="btn btn-sm btn-ghost" type="button" data-att-view="${a.id}" title="${t('storage.att_view')}">${icon('eye')}</button>
+                <a class="btn btn-sm btn-ghost" href="/api/admin/attachments/${a.id}/download" title="${t('storage.att_download')}">${icon('download')}</a>
+                <button class="btn btn-sm btn-ghost" type="button" data-att-del="${a.id}" title="${t('mail.delete')}">${icon('trash')}</button>
+              </td>
+            </tr>`).join('')}</tbody>
+        </table></div>
+        <div class="list-foot" style="padding:10px 0 0">
+          <span>${t('audit.page', { p: r.page, t: pages })} · ${r.total}</span>
+          <span style="display:flex;gap:6px">
+            <button class="btn btn-sm btn-ghost" type="button" id="att-prev" ${r.page <= 1 ? 'disabled' : ''}>${t('audit.prev')}</button>
+            <button class="btn btn-sm btn-ghost" type="button" id="att-next" ${r.page >= pages ? 'disabled' : ''}>${t('audit.next')}</button>
+          </span>
+        </div>` : `<div class="empty-state">${icon('paperclip')}<div>${t('storage.att_none')}</div></div>`;
+
+      const selAll = tableBox.querySelector('#att-sel-all');
+      if (selAll) {
+        selAll.checked = attState.items.length > 0 && attState.items.every(a => attState.selected.has(a.id));
+        selAll.addEventListener('change', () => {
+          if (selAll.checked) attState.items.forEach(a => attState.selected.add(a.id));
+          else attState.selected.clear();
+          tableBox.querySelectorAll('[data-att-chk]').forEach(c => { c.checked = selAll.checked; });
+          syncBatchBtn();
+        });
+      }
+      tableBox.querySelectorAll('[data-att-chk]').forEach(chk => chk.addEventListener('change', () => {
+        const id = Number(chk.dataset.attChk);
+        chk.checked ? attState.selected.add(id) : attState.selected.delete(id);
+        syncBatchBtn();
+      }));
+      tableBox.querySelectorAll('[data-att-view]').forEach(btn => btn.addEventListener('click', () => {
+        const a = attState.items.find(x => x.id === Number(btn.dataset.attView));
+        if (a) previewAttachment(a);
+      }));
+      tableBox.querySelectorAll('[data-att-del]').forEach(btn => btn.addEventListener('click', async () => {
+        const a = attState.items.find(x => x.id === Number(btn.dataset.attDel));
+        if (!a || !confirm(t('storage.att_del_confirm', { name: a.filename }))) return;
+        try {
+          const res = await API.del('/admin/attachments/' + a.id);
+          toast(t('storage.att_deleted', { n: res.deleted, size: fmtBytes(res.freedBytes) }), 'ok');
+          loadAttachments();
+        } catch (e) { toast(e.message, 'err'); }
+      }));
+      tableBox.querySelector('#att-prev')?.addEventListener('click', () => { attState.page--; loadAttachments(); });
+      tableBox.querySelector('#att-next')?.addEventListener('click', () => { attState.page++; loadAttachments(); });
+    } catch (e) { tableBox.innerHTML = `<div class="empty-state">${esc(e.message)}</div>`; }
+  }
+
+  let attDeb;
+  attQ.addEventListener('input', () => { clearTimeout(attDeb); attDeb = setTimeout(() => { attState.page = 1; loadAttachments(); }, 300); });
+  attLoc.addEventListener('change', () => { attState.page = 1; loadAttachments(); });
+  attExp.addEventListener('change', () => { attState.page = 1; loadAttachments(); });
+  el.querySelector('#att-refresh').addEventListener('click', () => loadAttachments());
+  batchBtn.addEventListener('click', async () => {
+    const ids = [...attState.selected];
+    if (!ids.length || !confirm(t('storage.att_batch_confirm', { n: ids.length }))) return;
+    batchBtn.disabled = true;
+    try {
+      const res = await API.post('/admin/attachments/batch-delete', { ids });
+      attState.selected.clear();
+      toast(t('storage.att_deleted', { n: res.deleted, size: fmtBytes(res.freedBytes) }), 'ok');
+      loadAttachments();
+    } catch (e) { toast(e.message, 'err'); }
+    finally { syncBatchBtn(); }
+  });
+  await loadAttachments();
 }
 
 // ---------- 系统设置 ----------

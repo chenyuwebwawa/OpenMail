@@ -1,5 +1,5 @@
-// 设置：个人资料 / 安全 / 过滤规则 / 黑名单 / 语言 / AI 助手 / 邮件模板（i18n 已接入）
-import { API, icon, toast, esc, modal, fmtFull, fmtBytes } from '../api.js';
+// 设置：个人资料 / 安全 / 客户端与服务 / 过滤规则 / 黑名单 / 语言 / AI 助手 / 邮件模板（i18n 已接入）
+import { API, icon, toast, esc, modal, fmtFull, fmtBytes, copyText } from '../api.js';
 import { t, getLocale, setLocale, installedLocales } from '../i18n.js';
 
 let section = 'profile';
@@ -11,8 +11,9 @@ export async function render(main) {
       <div class="page-head"><div><h2>${t('settings.title')}</h2><div class="sub">${t('settings.sub')}</div></div></div>
       <div class="settings-grid">
         <div class="settings-nav">
-          <button data-s="profile">${t('settings.profile')}</button>
+          <button data-s="profile" class="active">${t('settings.profile')}</button>
           <button data-s="security">${t('settings.security')}</button>
+          <button data-s="services">${t('settings.services')}</button>
           <button data-s="ai">${t('ai.title')}</button>
           <button data-s="templates">${t('tpl.title')}</button>
           <button data-s="filters">${t('settings.filters')}</button>
@@ -33,7 +34,7 @@ export async function render(main) {
 async function renderSection() {
   const el = document.getElementById('s-body');
   const views = {
-    profile: profileView, security: securityView, ai: aiView, templates: templatesView,
+    profile: profileView, security: securityView, services: servicesView, ai: aiView, templates: templatesView,
     filters: filtersView, blacklist: blacklistView, language: languageView,
   };
   el.innerHTML = '<div class="spinner"></div>';
@@ -440,6 +441,167 @@ async function disable2fa() {
     toast(t('sec.disable') + ' ✓', 'ok');
     renderSection();
   } catch (e) { toast(e.message, 'err'); }
+}
+
+// ---------- POP3 / IMAP / SMTP / Exchange / CardDAV 服务配置与授权码 ----------
+async function servicesView(el) {
+  const r = await API.get('/services/config');
+  const p = r.prefs;
+  const ep = r.endpoints;
+  const copyRow = (label, value) => `
+    <div class="svc-kv">
+      <span>${esc(label)}</span>
+      <span style="display:inline-flex;align-items:center;gap:4px;max-width:74%;justify-content:flex-end">
+        <code title="${esc(value)}">${esc(value)}</code>
+        <button class="copy-btn" type="button" data-copy="${esc(value)}" title="${t('dom.copied')}">${icon('copy')}</button>
+      </span>
+    </div>`;
+
+  const card = (id, title, desc, checked, rows) => `
+    <div class="svc-card">
+      <div class="svc-head">
+        <div>
+          <h4>${icon('server')} ${esc(title)}</h4>
+          <div style="font-size:12px;color:var(--text-3);margin-top:2px">${esc(desc)}</div>
+        </div>
+        <label class="switch"><input type="checkbox" data-svc="${id}" ${checked ? 'checked' : ''}><span class="slider"></span></label>
+      </div>
+      ${rows}
+    </div>`;
+
+  const scopeLabels = { all: t('svc.scope_all'), imap: 'IMAP', pop3: 'POP3', smtp: 'SMTP', exchange: 'Exchange', carddav: 'CardDAV' };
+  const formatScopes = (s) => (s === 'all' || !s)
+    ? `<span class="badge badge-blue">${esc(scopeLabels.all)}</span>`
+    : s.split(',').map(k => `<span class="badge">${esc(scopeLabels[k] || k.toUpperCase())}</span>`).join(' ');
+
+  el.innerHTML = `
+    <div class="card">
+      <div class="card-head"><h3>${icon('server')} ${t('svc.title')}</h3><span class="badge badge-blue">${esc(r.username)}</span></div>
+      <div class="card-body">
+        <p style="font-size:12.5px;color:var(--text-2);margin:0 0 12px">${t('svc.sub')}</p>
+        <div class="svc-grid">
+          ${card('imapEnabled', 'IMAP / IMAPS', t('svc.imap_desc'), p.imapEnabled,
+            copyRow(t('svc.host'), ep.imap.host) +
+            copyRow(t('svc.ssl_port'), String(ep.imap.sslPort)) +
+            copyRow(t('svc.starttls_port'), String(ep.imap.port)) +
+            copyRow(t('svc.user'), r.username))}
+          ${card('pop3Enabled', 'POP3 / POP3S', t('svc.pop3_desc'), p.pop3Enabled,
+            copyRow(t('svc.host'), ep.pop3.host) +
+            copyRow(t('svc.ssl_port'), String(ep.pop3.sslPort)) +
+            copyRow(t('svc.starttls_port'), String(ep.pop3.port)) +
+            copyRow(t('svc.user'), r.username))}
+          ${card('smtpEnabled', 'SMTP / SMTPS', t('svc.smtp_desc'), p.smtpEnabled,
+            copyRow(t('svc.host'), ep.smtp.host) +
+            copyRow(t('svc.ssl_port'), String(ep.smtp.sslPort)) +
+            copyRow(t('svc.starttls_port'), String(ep.smtp.port)) +
+            copyRow(t('svc.user'), r.username))}
+          ${card('exchangeEnabled', 'Exchange', t('svc.exchange_desc'), p.exchangeEnabled,
+            copyRow(t('svc.host'), ep.exchange.host) +
+            copyRow(t('svc.autodiscover'), ep.exchange.autodiscoverUrl) +
+            copyRow(t('svc.activesync'), ep.exchange.activesyncUrl) +
+            copyRow(t('svc.autoconfig'), ep.exchange.autoconfigUrl))}
+          ${card('carddavEnabled', 'CardDAV', t('svc.carddav_desc'), p.carddavEnabled,
+            copyRow(t('svc.carddav_url'), ep.carddav.url) +
+            copyRow(t('svc.carddav_ab'), ep.carddav.addressbookUrl) +
+            copyRow(t('svc.user'), r.username))}
+        </div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-top:16px">
+      <div class="card-head"><h3>${icon('key')} ${t('svc.keys_title')}（${r.keys.length}）</h3></div>
+      <div class="card-body">
+        <p style="font-size:12.5px;color:var(--text-2);margin:0 0 12px">${t('svc.keys_sub')}</p>
+        <div class="kv-row" style="margin-bottom:14px">
+          <div><div class="k">${t('svc.require_key')}</div><div class="d">${t('svc.require_key_d')}</div></div>
+          <label class="switch"><input type="checkbox" data-svc="requireAppPassword" ${p.requireAppPassword ? 'checked' : ''}><span class="slider"></span></label>
+        </div>
+        <form id="svc-key-form" style="padding:14px;background:var(--bg-hover);border-radius:10px;margin-bottom:16px">
+          <div class="form-row">
+            <div class="field" style="flex:1;margin-bottom:0">
+              <label for="sk-label">${t('svc.key_label')}</label>
+              <input class="input" id="sk-label" required maxlength="60" placeholder="${esc(t('svc.key_label_ph'))}">
+            </div>
+            <div style="display:flex;align-items:flex-end">
+              <button class="btn btn-primary" type="submit">${icon('key')} ${t('svc.key_gen')}</button>
+            </div>
+          </div>
+          <div style="margin-top:10px">
+            <div style="font-size:12px;color:var(--text-2)">${t('svc.key_scopes')}</div>
+            <div class="scope-chips">
+              <label class="scope-chip"><input type="checkbox" name="scope" value="imap" checked> IMAP</label>
+              <label class="scope-chip"><input type="checkbox" name="scope" value="pop3" checked> POP3</label>
+              <label class="scope-chip"><input type="checkbox" name="scope" value="smtp" checked> SMTP</label>
+              <label class="scope-chip"><input type="checkbox" name="scope" value="exchange" checked> Exchange</label>
+              <label class="scope-chip"><input type="checkbox" name="scope" value="carddav" checked> CardDAV</label>
+            </div>
+          </div>
+        </form>
+
+        ${r.keys.length ? `<div class="table-wrap"><table class="table">
+          <thead><tr><th>${t('svc.key_label')}</th><th>${t('svc.key_prefix')}</th><th>${t('svc.key_scopes')}</th><th>${t('svc.key_last_used')}</th><th>${t('dom.created_at')}</th><th></th></tr></thead>
+          <tbody>${r.keys.map(k => `
+            <tr>
+              <td><b>${esc(k.label)}</b></td>
+              <td><code>${esc(k.key_prefix)}-****-****-****</code></td>
+              <td>${formatScopes(k.scopes)}</td>
+              <td style="font-size:12px;color:var(--text-2)">${k.last_used_at ? `${fmtFull(k.last_used_at)}${k.last_used_protocol ? ` · ${esc(k.last_used_protocol.toUpperCase())}` : ''}` : t('svc.key_never')}</td>
+              <td style="font-size:12px">${fmtFull(k.created_at)}</td>
+              <td><button class="btn btn-sm btn-danger" data-revoke-key="${k.id}" data-key-name="${esc(k.label)}">${t('svc.key_revoke')}</button></td>
+            </tr>`).join('')}</tbody>
+        </table></div>` : `<div class="empty-state">${icon('key')}<div>${t('svc.key_none')}</div></div>`}
+      </div>
+    </div>`;
+
+  el.querySelectorAll('[data-copy]').forEach(btn => btn.addEventListener('click', async () => {
+    try { await copyText(btn.dataset.copy); toast(t('dom.copied'), 'ok'); }
+    catch { toast(t('dom.copy_fail'), 'err'); }
+  }));
+
+  el.querySelectorAll('[data-svc]').forEach(chk => chk.addEventListener('change', async () => {
+    const key = chk.dataset.svc;
+    chk.disabled = true;
+    try {
+      await API.put('/services/config', { [key]: chk.checked });
+      toast(t('svc.saved'), 'ok');
+    } catch (e) {
+      chk.checked = !chk.checked;
+      toast(e.message, 'err');
+    } finally { chk.disabled = false; }
+  }));
+
+  el.querySelector('#svc-key-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const label = el.querySelector('#sk-label').value.trim();
+    const scopes = [...el.querySelectorAll('input[name="scope"]:checked')].map(x => x.value);
+    if (!label) return toast(t('svc.key_label_ph'), 'err');
+    if (!scopes.length) return toast(t('svc.key_scopes'), 'err');
+    try {
+      const created = await API.post('/services/keys', { label, scopes });
+      const m = modal({
+        title: t('svc.key_created_title'),
+        body: `
+          <p style="font-size:13px;color:var(--text-2);margin-bottom:14px">${t('svc.key_once_warn')}</p>
+          <div class="otp-secret" style="margin-bottom:14px">${esc(created.key)}</div>
+          <div style="text-align:center"><button class="btn btn-primary" id="sk-copy-once" type="button">${icon('copy')} ${t('dom.copy_all')}</button></div>`,
+        footer: `<button class="btn" data-close>${t('dom.close')}</button>`,
+        onClose: () => renderSection(),
+      });
+      m.el.querySelector('#sk-copy-once').addEventListener('click', async () => {
+        try { await copyText(created.key); toast(t('dom.copied'), 'ok'); }
+        catch { toast(t('dom.copy_fail'), 'err'); }
+      });
+    } catch (err) { toast(err.message, 'err'); }
+  });
+
+  el.querySelectorAll('[data-revoke-key]').forEach(btn => btn.addEventListener('click', async () => {
+    if (!confirm(t('svc.key_revoke_confirm', { name: btn.dataset.keyName }))) return;
+    try {
+      await API.del('/services/keys/' + btn.dataset.revokeKey);
+      toast(t('svc.key_revoked'), 'ok');
+      renderSection();
+    } catch (err) { toast(err.message, 'err'); }
+  }));
 }
 
 // ---------- 过滤规则 ----------

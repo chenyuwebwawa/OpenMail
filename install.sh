@@ -103,7 +103,7 @@ import { execFileSync } from 'node:child_process';
 const [root, branch] = process.argv.slice(2);
 const BUILTIN_LOCALES = new Set(['public/locales/en.json', 'public/locales/zh.json']);
 const LEGACY_COMMIT = /^(?:runtime data snapshot\b|Merge (?:branch|remote-tracking branch) ['"]?(?:refs\/remotes\/)?(?:origin\/)?main['"]?(?:\s|$))/i;
-const PROTECTED = ['data', 'files', '.env', 'node_modules', '.openmail-backups'];
+const PROTECTED = ['data', 'files', '.env', 'node_modules', '.openmail-backups', '.npm', '.cache', '.config', '.local'];
 const isProtected = f => !!f && (PROTECTED.some(d => f === d || f.startsWith(d + '/')) || f.startsWith('.openmail-stage-'));
 const isLocale = f => /^public\/locales\/[^/]+\.json$/.test(f) && !BUILTIN_LOCALES.has(f);
 const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', GIT_EDITOR: ':', GIT_MERGE_AUTOEDIT: 'no' };
@@ -139,7 +139,7 @@ function parseRawDiffZ(raw) {
 }
 
 const excludes = [...PROTECTED.map(d => `:(exclude)${d}`), ':(exclude).openmail-stage-*'];
-const entries = parseStatusZ(gitRaw('status', '--porcelain=v1', '-z', '--', '.', ...excludes));
+const entries = parseStatusZ(gitRaw('status', '--porcelain=v1', '-z', '--untracked-files=no', '--', '.', ...excludes));
 const hasPkgJson = entries.some(e => e.file === 'package.json');
 const lockDrifted = !hasPkgJson && entries.some(e => e.file === 'package-lock.json' && e.xy === ' M');
 const dirty = entries.map(e => e.file).filter(f => !isProtected(f) && !isLocale(f) && !(lockDrifted && f === 'package-lock.json'));

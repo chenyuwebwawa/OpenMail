@@ -4,6 +4,9 @@ import { q } from '../db.js';
 import { normalizePattern, setSenderRule, spamThreshold } from '../mail/antispam.js';
 import { config } from '../config.js';
 import { requireAuth, logAudit } from '../util/auth.js';
+import {
+  getServicePrefs, saveServicePrefs, createAppPassword, listAppPasswords, revokeAppPassword, serverHost,
+} from '../util/protocol-auth.js';
 
 const router = Router();
 
@@ -92,5 +95,57 @@ for (const [path, table] of [['/blacklist', 'blacklist'], ['/trusted-senders', '
     res.json({ ok: true });
   });
 }
+
+// ---------- POP3 / IMAP / SMTP / Exchange / CardDAV 服务配置与客户端密钥 ----------
+router.get('/services/config', requireAuth(), (req, res) => {
+  const host = serverHost();
+  const base = config.baseUrl.replace(/\/+$/, '');
+  const encAddr = encodeURIComponent(req.user.address);
+  res.json({
+    username: req.user.address,
+    host,
+    prefs: getServicePrefs(req.user.id),
+    endpoints: {
+      imap: { host, port: config.imapPort, sslPort: config.imapsPort },
+      pop3: { host, port: config.pop3Port, sslPort: config.pop3sPort },
+      smtp: { host, port: config.submissionPort, sslPort: config.smtpsPort },
+      exchange: {
+        host,
+        autodiscoverUrl: `${base}/autodiscover/autodiscover.xml`,
+        activesyncUrl: `${base}/Microsoft-Server-ActiveSync`,
+        autoconfigUrl: `${base}/.well-known/autoconfig/mail/config-v1.1.xml`,
+      },
+      carddav: {
+        host,
+        url: `${base}/carddav/`,
+        addressbookUrl: `${base}/carddav/users/${encAddr}/contacts/`,
+      },
+    },
+    keys: listAppPasswords(req.user.id),
+  });
+});
+
+router.put('/services/config', requireAuth(), (req, res) => {
+  const prefs = saveServicePrefs(req.user.id, req.body || {});
+  logAudit(req, 'settings.services', JSON.stringify(prefs));
+  res.json({ ok: true, prefs });
+});
+
+router.post('/services/keys', requireAuth(), (req, res) => {
+  try {
+    const created = createAppPassword(req.user.id, req.body || {});
+    logAudit(req, 'settings.key_create', `${created.label} (${created.scopes})`);
+    res.status(201).json(created);
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+router.delete('/services/keys/:id', requireAuth(), (req, res) => {
+  const ok = revokeAppPassword(req.user.id, req.params.id);
+  if (!ok) return res.status(404).json({ error: '密钥不存在' });
+  logAudit(req, 'settings.key_revoke', `id=${req.params.id}`);
+  res.json({ ok: true });
+});
 
 export default router;

@@ -15,7 +15,7 @@ export function openCompose(opts = {}) {
 
   let to = '', cc = '', bcc = '', subject = '', html = '', inReplyTo = '', references = '';
   const myAddr = API.user?.address || '';
-  const titleMap = { new: 'compose.title', reply: 'compose.title_reply', replyall: 'compose.title_replyall', forward: 'compose.title_forward', draft: 'compose.title_draft' };
+  const titleMap = { new: 'compose.title', reply: 'compose.title_reply', replyall: 'compose.title_replyall', forward: 'compose.title_forward', forward_attach: 'mail.forward_attach', draft: 'compose.title_draft' };
 
   if (mode === 'reply' && msg) {
     to = msg.reply_to || msg.from_addr || '';
@@ -37,6 +37,10 @@ export function openCompose(opts = {}) {
     html = `<p><br></p><div data-mail-tail="quote"><p>${t('compose.fwd_header')}</p>
       <p><b>${t('compose.fwd_from')}:</b> ${esc(msg.from_addr)}<br><b>${t('compose.fwd_to')}:</b> ${esc(msg.to_addrs)}<br><b>${t('compose.fwd_subject')}:</b> ${esc(msg.subject)}<br><b>${t('compose.fwd_date')}:</b> ${new Date(msg.delivered_at).toLocaleString()}</p>
       <blockquote>${quotedBody(msg)}</blockquote></div>`;
+  } else if (mode === 'forward_attach' && msg) {
+    to = '';
+    subject = /^fwd:/i.test(msg.subject || '') ? msg.subject : `Fwd: ${msg.subject || ''}`;
+    html = `<p><br></p>`;
   } else if (mode === 'draft' && msg) {
     draftId = msg.id;
     to = msg.to_addrs || ''; cc = msg.cc_addrs || ''; bcc = msg.bcc_addrs || '';
@@ -186,6 +190,11 @@ export function openCompose(opts = {}) {
   bindComposeAI(el, { mode, msg });
 
   if (draftId) refreshAtts();
+  if (Array.isArray(opts.initialFiles) && opts.initialFiles.length) {
+    Promise.resolve().then(async () => {
+      for (const f of opts.initialFiles) await uploadAttachment(f);
+    });
+  }
 
   function collect() {
     const get = f => {

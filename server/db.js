@@ -119,6 +119,7 @@ CREATE TABLE IF NOT EXISTS messages (
   size INTEGER DEFAULT 0,
   is_read INTEGER DEFAULT 0,
   is_starred INTEGER DEFAULT 0,
+  is_pinned INTEGER NOT NULL DEFAULT 0,
   is_answered INTEGER DEFAULT 0,
   is_forwarded INTEGER DEFAULT 0,
   is_draft INTEGER DEFAULT 0,
@@ -258,6 +259,30 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   created_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS user_service_prefs (
+  user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  pop3_enabled INTEGER NOT NULL DEFAULT 1,
+  imap_enabled INTEGER NOT NULL DEFAULT 1,
+  smtp_enabled INTEGER NOT NULL DEFAULT 1,
+  exchange_enabled INTEGER NOT NULL DEFAULT 1,
+  carddav_enabled INTEGER NOT NULL DEFAULT 1,
+  require_app_password INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS app_passwords (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  label TEXT NOT NULL,
+  scopes TEXT NOT NULL DEFAULT 'all',
+  key_prefix TEXT NOT NULL DEFAULT '',
+  key_hash TEXT NOT NULL,
+  last_used_at INTEGER,
+  last_used_protocol TEXT DEFAULT '',
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_app_passwords_user ON app_passwords(user_id);
+
 CREATE TABLE IF NOT EXISTS outbound_queue (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   message_id INTEGER,
@@ -286,6 +311,9 @@ function migrate() {
   }
   if (!cols('messages').includes('spam_reason')) {
     db.exec("ALTER TABLE messages ADD COLUMN spam_reason TEXT NOT NULL DEFAULT ''");
+  }
+  if (!cols('messages').includes('is_pinned')) {
+    db.exec('ALTER TABLE messages ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0');
   }
   if (!cols('outbound_queue').includes('created_at')) {
     db.exec('ALTER TABLE outbound_queue ADD COLUMN created_at INTEGER');

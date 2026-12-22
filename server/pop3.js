@@ -3,7 +3,7 @@ import net from 'node:net';
 import fs from 'node:fs';
 import { once } from 'node:events';
 import tls from 'node:tls';
-import bcrypt from 'bcryptjs';
+import { verifyProtocolAuth } from './util/protocol-auth.js';
 import { q, now, audit } from './db.js';
 import { config } from './config.js';
 import { getTLSContext } from './util/tlsutil.js';
@@ -88,15 +88,14 @@ function handleConnection(socket) {
       case 'PASS': {
         const name = pendingName;
         if (!name) { write('-ERR USER first\r\n'); return; }
-        const addr = name.includes('@') ? name : `${name}@${config.primaryDomain}`;
-        const u = q.get('SELECT * FROM users WHERE address = ?', addr);
-        if (!u || u.status === 'banned' || !(await bcrypt.compare(arg || '', u.password_hash))) {
+        const authRes = await verifyProtocolAuth(name, arg || '', 'pop3');
+        if (!authRes.ok) {
           user = null;
           write('-ERR authentication failed\r\n');
-          auditLog(null, 'pop3.login_failed', addr);
+          auditLog(null, 'pop3.login_failed', `${name} (${authRes.reason})`);
           return;
         }
-        user = u;
+        user = authRes.user;
         messages = mailboxMessages();
         write(`+OK ${user.address} maildrop locked and ready\r\n`);
         auditLog(user.id, 'pop3.login', `${user.address}`);

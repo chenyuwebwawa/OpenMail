@@ -9,10 +9,11 @@ import fs from 'node:fs';
 import { q, now, audit, getSetting } from '../db.js';
 import { requireAuth, logAudit } from '../util/auth.js';
 import {
-  listMessages, searchAllFolders, getMessageFull, moveMessages, trashMessages, reportJunk,
+  listMessages, searchAllFolders, searchCorrespondence, getMessageFull, getMessageRaw, moveMessages, trashMessages, reportJunk,
   deleteForever, setFlags, emptyFolder, archiveRead, countFolder, getFolderByType,
   getOrCreateCustomFolder, ensureSystemFolders, makeSnippet,
 } from '../mail/mailstore.js';
+import { normalizePattern, setSenderRule } from '../mail/antispam.js';
 import { sendMessage } from '../mail/outbound.js';
 import { resolveRcpt } from '../mail/delivery.js';
 
@@ -63,7 +64,11 @@ router.delete('/folders/:id', requireAuth(), (req, res) => {
 
 // ---------- 邮件列表 / 搜索 ----------
 router.get('/messages', requireAuth(), (req, res) => {
-  const { folderId, q: search, page = '1', pageSize = '50', starred, unread } = req.query;
+  const { folderId, q: search, correspondent, page = '1', pageSize = '50', starred, unread } = req.query;
+  if (correspondent) {
+    const results = searchCorrespondence(req.user.id, String(correspondent));
+    return res.json({ messages: results, total: results.length, searchAll: true, correspondent: String(correspondent) });
+  }
   if (search) {
     const results = searchAllFolders(req.user.id, String(search));
     return res.json({ messages: results.slice(0, 200), total: results.length, searchAll: true });
@@ -119,10 +124,92 @@ router.post('/messages/:id/read', requireAuth(), (req, res) => {
 
 router.post('/messages/:id/flags', requireAuth(), (req, res) => {
   const flags = {};
-  for (const k of ['is_read', 'is_starred', 'is_answered', 'is_forwarded']) {
+  for (const k of ['is_read', 'is_starred', 'is_pinned', 'is_answered', 'is_forwarded']) {
     if (k in (req.body || {})) flags[k] = !!req.body[k];
   }
   setFlags(req.user.id, [parseInt(req.params.id)], flags);
+  res.json({ ok: true });
+});
+
+function safeEmlFilename(subject, id) {
+  const clean = String(subject || `message-${id}`).replace(/[\\/:*?"<>|\r\n]+/g, '_').trim().slice(0, 80) || `message-${id}`;
+  return clean.endsWith('.eml') ? clean : `${clean}.eml`;
+}
+
+router.get('/messages/:id/raw', requireAuth(), async (req, res) => {
+  const id = parseInt(req.params.id);
+  const raw = getMessageRaw(req.user.id, id);
+  if (!raw) return res.status(404).json({ error: '邮件不存在' });
+  const filename = safeEmlFilename(raw.subject, id);
+  const maxPreview = 2 * 1024 * 1024;
+  try {
+    let text = '';
+    let truncated = false;
+    if (raw.file) {
+      const fh = await fs.promises.open(raw.file, 'r');
+      try {
+        const len = Math.min(raw.size, maxPreview);
+        const buf = Buffer.alloc(len);
+        const { bytesRead } = await fh.read(buf, 0, len, 0);
+        text = buf.subarray(0, bytesRead).toString('utf8');
+        truncated = raw.size > maxPreview;
+      } finally { await fh.close(); }
+    } else {
+      truncated = raw.buffer.length > maxPreview;
+      text = raw.buffer.subarray(0, maxPreview).toString('utf8');
+    }
+    res.json({ raw: text, truncated, size: raw.size, filename });
+  } catch {
+    res.status(500).json({ error: '读取邮件原文失败' });
+  }
+});
+
+router.get('/messages/:id/eml', requireAuth(), async (req, res) => {
+  const id = parseInt(req.params.id);
+  const raw = getMessageRaw(req.user.id, id);
+  if (!raw) return res.status(404).json({ error: '邮件不存在' });
+  const filename = safeEmlFilename(raw.subject, id);
+  res.setHeader('Content-Type', 'message/rfc822; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`);
+  res.setHeader('Content-Length', raw.size);
+  res.setHeader('Cache-Control', 'private, no-store');
+  try {
+    if (raw.file) await pipeline(fs.createReadStream(raw.file), res);
+    else res.end(raw.buffer);
+  } catch {
+    if (!res.headersSent && !res.destroyed) res.status(500).json({ error: '导出 EML 失败' });
+  }
+});
+
+router.post('/messages/:id/block', requireAuth(), (req, res) => {
+  const id = parseInt(req.params.id);
+  const m = q.get('SELECT id, from_addr, folder_id FROM messages WHERE id = ? AND user_id = ?', id, req.user.id);
+  if (!m) return res.status(404).json({ error: '邮件不存在' });
+  const sender = normalizePattern(m.from_addr);
+  if (!sender || !sender.includes('@')) return res.status(400).json({ error: '该邮件没有可拒收的发件人地址' });
+  setSenderRule(req.user.id, sender, false);
+  const junk = getFolderByType(req.user.id, 'junk');
+  if (junk && m.folder_id !== junk.id) {
+    moveMessages(req.user.id, [m.id], junk.id);
+    q.run("UPDATE messages SET spam_reason = 'blocked' WHERE id = ? AND user_id = ?", m.id, req.user.id);
+  }
+  logAudit(req, 'mail.block_sender', `拒收发件人 ${sender} (msg#${m.id})`);
+  res.json({ ok: true, blocked: sender });
+});
+
+router.post('/messages/:id/report', requireAuth(), (req, res) => {
+  const id = parseInt(req.params.id);
+  const m = q.get('SELECT id, from_addr, subject, spam_score, folder_id FROM messages WHERE id = ? AND user_id = ?', id, req.user.id);
+  if (!m) return res.status(404).json({ error: '邮件不存在' });
+  const changed = reportJunk(req.user.id, [m.id], true);
+  if (!changed) {
+    const sender = normalizePattern(m.from_addr);
+    if (sender && sender.includes('@')) setSenderRule(req.user.id, sender, false);
+    const junk = getFolderByType(req.user.id, 'junk');
+    if (junk && m.folder_id !== junk.id) moveMessages(req.user.id, [m.id], junk.id);
+    q.run("UPDATE messages SET spam_reason = 'reported' WHERE id = ? AND user_id = ?", m.id, req.user.id);
+  }
+  logAudit(req, 'mail.report_abuse', `举报垃圾/滥用邮件 msg#${m.id} from=${m.from_addr} subject="${String(m.subject || '').slice(0, 80)}" score=${m.spam_score}`);
   res.json({ ok: true });
 });
 
@@ -136,6 +223,8 @@ router.post('/messages/batch', requireAuth(), (req, res) => {
     case 'unread': setFlags(req.user.id, ids, { is_read: false }); break;
     case 'star': setFlags(req.user.id, ids, { is_starred: true }); break;
     case 'unstar': setFlags(req.user.id, ids, { is_starred: false }); break;
+    case 'pin': setFlags(req.user.id, ids, { is_pinned: true }); break;
+    case 'unpin': setFlags(req.user.id, ids, { is_pinned: false }); break;
     case 'junk':
     case 'not_junk': {
       const changed = reportJunk(req.user.id, ids, action === 'junk');

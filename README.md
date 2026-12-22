@@ -11,7 +11,7 @@
   <img src="docs/screenshots/admin-dns.png" width="49%" alt="DNS configuration helper" />
 </p>
 
-[简体中文文档](README.zh-CN.md) · [OpenMail 1.1.0 release notes (中文)](CHANGELOG.md)
+[简体中文文档](README.zh-CN.md) · [OpenMail 1.2.0 release notes (中文)](CHANGELOG.md)
 
 ---
 

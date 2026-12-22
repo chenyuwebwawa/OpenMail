@@ -40,7 +40,7 @@ export async function command(cwd, file, args, timeout = 30000) {
 }
 
 function protectedDirs(root = ROOT) {
-  const dirs = ['data', 'files', '.env', 'node_modules', '.openmail-backups'];
+  const dirs = ['data', 'files', '.env', 'node_modules', '.openmail-backups', '.npm', '.cache', '.config', '.local'];
   for (const dir of [config.dataDir, config.filesDir]) {
     const relative = path.relative(root, dir).split(path.sep).join('/');
     if (relative && !relative.startsWith('..') && !path.isAbsolute(relative)) dirs.push(relative);
@@ -104,7 +104,8 @@ async function inspectDirty(root, dirs) {
     ...dirs.map(d => `:(exclude)${d}`),
     ':(exclude).openmail-stage-*',
   ];
-  const raw = await runRaw(root, 'git', ['-c', 'core.filemode=false', 'status', '--porcelain=v1', '-z', '--', '.', ...excludes]);
+  // 仅检测已追踪源码文件的改动，忽略服务器运行期落在目录内的未追踪缓存/杂项目录（如 .npm/、临时备份目录）。
+  const raw = await runRaw(root, 'git', ['-c', 'core.filemode=false', 'status', '--porcelain=v1', '-z', '--untracked-files=no', '--', '.', ...excludes]);
   const entries = parseStatusZ(raw);
   const hasPackageJsonChange = entries.some(e => e.file === 'package.json');
   const lockfileDrifted = !hasPackageJsonChange && entries.some(e => e.file === 'package-lock.json' && e.xy === ' M');

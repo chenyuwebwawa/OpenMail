@@ -19,6 +19,7 @@ import adminRoutes from './routes/admin.js';
 import langRoutes from './routes/langs.js';
 import templateRoutes from './routes/templates.js';
 import aiRoutes from './routes/ai.js';
+import davRoutes from './routes/dav.js';
 import { startSMTPServers } from './smtp.js';
 import { startImapServer } from './imap.js';
 import { startPop3Server } from './pop3.js';
@@ -85,6 +86,7 @@ app.use('/api', adminRoutes);
 app.use('/api', langRoutes);
 app.use('/api', templateRoutes);
 app.use('/api', aiRoutes);
+app.use(davRoutes);
 
 // 静态资源 + 双前端路由：/ 为邮箱客户端（直达），/home 为产品官网
 const __dirname = path.dirname(fileURLToPath(import.meta.url));

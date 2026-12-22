@@ -3,8 +3,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
 import { config } from '../config.js';
-import { q, getSetting, setSetting } from '../db.js';
+import { db, q, getSetting, setSetting, audit } from '../db.js';
 import { saveAttachmentBuffer } from './mailstore.js';
+
+const DAY_MS = 86400_000;
+const MAX_RETENTION_DAYS = 36500;
 
 const key = crypto.createHash('sha256').update('openmail-storage:' + config.secret).digest();
 const remote = /^storage:(\d+):([a-f0-9-]{36})$/;
@@ -183,4 +186,195 @@ export async function cleanAttachments() {
       }
     }
   } finally { cleaning = false; }
+}
+
+// ---------- 附件过期策略与全局管理 ----------
+export function attachmentRetentionDays() {
+  const n = parseInt(getSetting('attachment_retention_days', '0'), 10);
+  return Number.isInteger(n) && n > 0 ? Math.min(MAX_RETENTION_DAYS, n) : 0;
+}
+
+export function setAttachmentRetentionDays(days) {
+  const n = Number(days);
+  if (!Number.isInteger(n) || n < 0 || n > MAX_RETENTION_DAYS) {
+    throw new Error(`附件保存天数须为 0（永久保存）或 1–${MAX_RETENTION_DAYS} 的整数`);
+  }
+  setSetting('attachment_retention_days', String(n));
+  return n;
+}
+
+function remoteStorageTypeMap() {
+  const map = new Map();
+  for (const row of q.all('SELECT id FROM storage_profiles')) {
+    try { map.set(row.id, profile(row.id).type); }
+    catch { map.set(row.id, 'remote'); }
+  }
+  return map;
+}
+
+export function attachmentStats(nowMs = Date.now()) {
+  const retentionDays = attachmentRetentionDays();
+  const cutoff = retentionDays > 0 ? nowMs - retentionDays * DAY_MS : -1;
+  const row = q.get(
+    `SELECT
+       COUNT(*) AS totalCount,
+       COALESCE(SUM(size), 0) AS totalBytes,
+       SUM(CASE WHEN path NOT LIKE 'storage:%' THEN 1 ELSE 0 END) AS localCount,
+       COALESCE(SUM(CASE WHEN path NOT LIKE 'storage:%' THEN size ELSE 0 END), 0) AS localBytes,
+       SUM(CASE WHEN path LIKE 'storage:%' THEN 1 ELSE 0 END) AS remoteCount,
+       COALESCE(SUM(CASE WHEN path LIKE 'storage:%' THEN size ELSE 0 END), 0) AS remoteBytes,
+       SUM(CASE WHEN ? > 0 AND created_at <= ? THEN 1 ELSE 0 END) AS expiredCount
+     FROM attachments`,
+    retentionDays, cutoff
+  );
+  const pending = q.get('SELECT COUNT(*) AS c FROM attachment_cleanup').c;
+  return {
+    totalCount: row.totalCount || 0,
+    totalBytes: row.totalBytes || 0,
+    localCount: row.localCount || 0,
+    localBytes: row.localBytes || 0,
+    remoteCount: row.remoteCount || 0,
+    remoteBytes: row.remoteBytes || 0,
+    expiredCount: row.expiredCount || 0,
+    pendingCleanupCount: pending || 0,
+    retentionDays,
+  };
+}
+
+export function listAllAttachments({ page = 1, pageSize = 30, q: term = '', location = 'all', expiredOnly = false } = {}) {
+  const retentionDays = attachmentRetentionDays();
+  const nowMs = Date.now();
+  const cutoff = retentionDays > 0 ? nowMs - retentionDays * DAY_MS : -1;
+  const limit = Math.max(1, Math.min(100, parseInt(pageSize, 10) || 30));
+  const curPage = Math.max(1, parseInt(page, 10) || 1);
+  const offset = (curPage - 1) * limit;
+
+  const where = ['1=1'];
+  const args = [];
+  if (term) {
+    const like = `%${String(term).trim()}%`;
+    where.push("(a.filename LIKE ? OR u.address LIKE ? OR COALESCE(m.subject, '') LIKE ?)");
+    args.push(like, like, like);
+  }
+  if (location === 'local') where.push("a.path NOT LIKE 'storage:%'");
+  else if (location === 'remote') where.push("a.path LIKE 'storage:%'");
+  if (expiredOnly) {
+    if (retentionDays <= 0) where.push('1=0');
+    else { where.push('a.created_at <= ?'); args.push(cutoff); }
+  }
+  const whereSql = where.join(' AND ');
+  const total = q.get(
+    `SELECT COUNT(*) AS c FROM attachments a
+     LEFT JOIN users u ON u.id = a.user_id
+     LEFT JOIN messages m ON m.id = a.message_id
+     WHERE ${whereSql}`,
+    ...args
+  ).c;
+
+  const rows = q.all(
+    `SELECT a.id, a.message_id, a.user_id, a.filename, a.content_type, a.size, a.path, a.is_inline, a.created_at,
+            COALESCE(u.address, '') AS user_address,
+            COALESCE(m.subject, '') AS subject,
+            COALESCE(m.is_draft, 0) AS is_draft
+     FROM attachments a
+     LEFT JOIN users u ON u.id = a.user_id
+     LEFT JOIN messages m ON m.id = a.message_id
+     WHERE ${whereSql}
+     ORDER BY a.created_at DESC, a.id DESC
+     LIMIT ? OFFSET ?`,
+    ...args, limit, offset
+  );
+
+  const typeMap = remoteStorageTypeMap();
+  const attachments = rows.map(r => {
+    const match = remote.exec(r.path);
+    const storage = match ? (typeMap.get(Number(match[1])) || 'remote') : 'local';
+    const expiresAt = retentionDays > 0 ? r.created_at + retentionDays * DAY_MS : null;
+    return {
+      id: r.id,
+      message_id: r.message_id,
+      user_id: r.user_id,
+      user_address: r.user_address,
+      subject: r.subject,
+      is_draft: !!r.is_draft,
+      filename: r.filename,
+      content_type: r.content_type,
+      size: r.size,
+      is_inline: !!r.is_inline,
+      storage,
+      created_at: r.created_at,
+      expires_at: expiresAt,
+      is_expired: expiresAt !== null && expiresAt <= nowMs,
+    };
+  });
+
+  return { attachments, total, page: curPage, pageSize: limit, retentionDays, stats: attachmentStats(nowMs) };
+}
+
+export async function deleteAttachmentsByIds(ids) {
+  const cleanIds = [...new Set((Array.isArray(ids) ? ids : [ids]).map(Number).filter(Number.isSafeInteger))];
+  if (!cleanIds.length) return { deleted: 0, freedBytes: 0, filenames: [] };
+  const ph = cleanIds.map(() => '?').join(',');
+  const rows = q.all(`SELECT id, message_id, user_id, path, size, filename FROM attachments WHERE id IN (${ph})`, ...cleanIds);
+  if (!rows.length) return { deleted: 0, freedBytes: 0, filenames: [] };
+
+  const msgIds = new Set();
+  const userDelta = new Map();
+  const paths = new Set();
+  let freedBytes = 0;
+
+  const delPh = rows.map(() => '?').join(',');
+  db.exec('BEGIN');
+  try {
+    q.run(`DELETE FROM attachments WHERE id IN (${delPh})`, ...rows.map(r => r.id));
+    for (const r of rows) {
+      msgIds.add(r.message_id);
+      paths.add(r.path);
+      freedBytes += r.size || 0;
+      userDelta.set(r.user_id, (userDelta.get(r.user_id) || 0) + (r.size || 0));
+    }
+    for (const mid of msgIds) {
+      const hasMore = q.get('SELECT 1 FROM attachments WHERE message_id = ? LIMIT 1', mid);
+      q.run('UPDATE messages SET has_attachments = ? WHERE id = ?', hasMore ? 1 : 0, mid);
+    }
+    for (const [uid, bytes] of userDelta) {
+      if (bytes > 0) q.run('UPDATE users SET used_bytes = MAX(0, used_bytes - ?) WHERE id = ?', bytes, uid);
+    }
+    for (const file of paths) {
+      if (!q.get('SELECT 1 FROM attachments WHERE path = ? LIMIT 1', file)) {
+        q.run('INSERT OR REPLACE INTO attachment_cleanup(path, due) VALUES(?, 0)', file);
+      }
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+
+  await cleanAttachments();
+  return { deleted: rows.length, freedBytes, filenames: rows.map(r => r.filename) };
+}
+
+let purging = false;
+export async function purgeExpiredAttachments(nowMs = Date.now()) {
+  if (purging) return { purged: 0, freedBytes: 0 };
+  const days = attachmentRetentionDays();
+  if (days <= 0) return { purged: 0, freedBytes: 0 };
+  purging = true;
+  let purged = 0, freedBytes = 0;
+  try {
+    const cutoff = nowMs - days * DAY_MS;
+    for (;;) {
+      const batch = q.all('SELECT id FROM attachments WHERE created_at <= ? ORDER BY id LIMIT 200', cutoff).map(r => r.id);
+      if (!batch.length) break;
+      const res = await deleteAttachmentsByIds(batch);
+      purged += res.deleted;
+      freedBytes += res.freedBytes;
+      if (batch.length < 200) break;
+    }
+    if (purged > 0) {
+      audit(null, 'system', 'storage.purge_expired', `自动清理 ${purged} 个过期附件（策略 ${days} 天，释放 ${freedBytes} B）`);
+    }
+    return { purged, freedBytes };
+  } finally { purging = false; }
 }

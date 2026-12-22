@@ -28,6 +28,7 @@ const { startSMTPServers } = await import('../server/smtp.js');
 const app = express();
 app.use(express.json());
 for (const route of ['mail', 'settings', 'admin']) app.use('/api', (await import('../server/routes/' + route + '.js')).default);
+app.use((await import('../server/routes/dav.js')).default);
 
 const keys = generateDkimKeys();
 const records = {
@@ -399,6 +400,12 @@ test('更新自动兼容旧快照分叉与 lockfile 漂移，绝不丢失运行�
   assert.equal(checked.dirty, false);
   assert.equal(checked.lockfileDrifted, true);
 
+  // 服务器运行期产生的未追踪目录（如 .npm/、旧注释目录）不应触发误报 dirty
+  fs.mkdirSync(path.join(root, '.npm'), { recursive: true });
+  fs.writeFileSync(path.join(root, '.npm/cache.json'), '{}');
+  fs.mkdirSync(path.join(root, 'data # SQLite 数据目录'), { recursive: true });
+  assert.equal((await checkSource(root)).dirty, false);
+
   // 编辑内置 en.json 仍会被拦截，恢复后放行
   fs.writeFileSync(path.join(root, 'public/locales/en.json'), '{"hi":"edited"}');
   assert.equal((await checkSource(root)).dirty, true);
@@ -519,4 +526,154 @@ test('FTP 测试上传、读回和清理（回环接口上的被动模式）', a
   await api(admin, 'PUT', '/admin/storage', { type: 'local' });
   const result = await fetch('http://127.0.0.1:' + web.address().port + '/api/attachments/' + id + '/download', { headers: { Authorization: 'Bearer ' + bob.token } });
   assert.equal(await result.text(), 'ftp');
+});
+
+test('v1.2.0 客户端服务开关、授权码生成与校验、CardDAV 与 Exchange 自动发现', async () => {
+  const { verifyProtocolAuth } = await import('../server/util/protocol-auth.js');
+  const bcrypt = (await import('bcryptjs')).default;
+  q.run('UPDATE users SET password_hash = ? WHERE id = ?', bcrypt.hashSync('MainPass123!', 4), alice.id);
+
+  // 1) 读取默认配置
+  const cfg = await api(alice, 'GET', '/services/config');
+  assert.equal(cfg.username, alice.address);
+  assert.equal(cfg.prefs.imapEnabled, true);
+  assert.equal(cfg.prefs.carddavEnabled, true);
+  assert.ok(cfg.endpoints.carddav.url.endsWith('/carddav/'));
+  assert.ok(cfg.endpoints.exchange.autodiscoverUrl.endsWith('/autodiscover/autodiscover.xml'));
+
+  // 2) 生成仅允许 IMAP + CardDAV 的客户端授权码
+  const created = await api(alice, 'POST', '/services/keys', { label: 'iPhone', scopes: ['imap', 'carddav'] }, 201);
+  assert.match(created.key, /^[2-9a-z]{4}-[2-9a-z]{4}-[2-9a-z]{4}-[2-9a-z]{4}$/);
+
+  // 3) 开启「仅允许客户端使用授权码登录」+ 关闭 POP3
+  await api(alice, 'PUT', '/services/config', { pop3Enabled: false, requireAppPassword: true });
+  assert.equal((await verifyProtocolAuth(alice.address, 'MainPass123!', 'imap')).ok, false);
+  assert.equal((await verifyProtocolAuth(alice.address, created.key, 'pop3')).ok, false);
+  assert.equal((await verifyProtocolAuth(alice.address, created.key, 'smtp')).ok, false); // 超出 scope
+  const okImap = await verifyProtocolAuth(alice.address, created.key.replace(/-/g, ''), 'imap');
+  assert.equal(okImap.ok, true);
+  assert.equal(okImap.via, 'app_password');
+
+  // 4) CardDAV 完整 CRUD + PROPFIND + REPORT
+  const baseUrl = 'http://127.0.0.1:' + web.address().port;
+  const authHeader = 'Basic ' + Buffer.from(`${alice.address}:${created.key}`).toString('base64');
+  const prop = await fetch(`${baseUrl}/carddav/`, { method: 'PROPFIND', headers: { Authorization: authHeader } });
+  assert.equal(prop.status, 207);
+  assert.match(await prop.text(), /current-user-principal/);
+
+  const vcard = 'BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Charlie Zhang\r\nEMAIL:charlie@example.org\r\nTEL:13800001111\r\nEND:VCARD\r\n';
+  const abUrl = `${baseUrl}/carddav/users/${encodeURIComponent(alice.address)}/contacts/`;
+  const putRes = await fetch(`${abUrl}new-1.vcf`, { method: 'PUT', headers: { Authorization: authHeader, 'Content-Type': 'text/vcard' }, body: vcard });
+  assert.equal(putRes.status, 201);
+
+  const reportRes = await fetch(abUrl, { method: 'REPORT', headers: { Authorization: authHeader, 'Content-Type': 'application/xml' }, body: '<card:addressbook-query xmlns:card="urn:ietf:params:xml:ns:carddav"/>' });
+  assert.equal(reportRes.status, 207);
+  assert.match(await reportRes.text(), /charlie@example\.org/);
+
+  // 跨账号访问 CardDAV 必须返回 403
+  const crossRes = await fetch(`${baseUrl}/carddav/users/${encodeURIComponent(bob.address)}/contacts/`, { method: 'PROPFIND', headers: { Authorization: authHeader } });
+  assert.equal(crossRes.status, 403);
+
+  // 5) Exchange Autodiscover（需 exchange scope）+ Mozilla Autoconfig
+  const exKey = await api(alice, 'POST', '/services/keys', { label: 'Outlook', scopes: ['exchange'] }, 201);
+  const exAuth = 'Basic ' + Buffer.from(`${alice.address}:${exKey.key}`).toString('base64');
+  const adRes = await fetch(`${baseUrl}/autodiscover/autodiscover.xml`, { method: 'POST', headers: { Authorization: exAuth, 'Content-Type': 'text/xml' }, body: '<Autodiscover/>' });
+  assert.equal(adRes.status, 200);
+  const adXml = await adRes.text();
+  assert.match(adXml, /<Type>IMAP<\/Type>/);
+  assert.match(adXml, /<Type>SMTP<\/Type>/);
+
+  const acRes = await fetch(`${baseUrl}/.well-known/autoconfig/mail/config-v1.1.xml`);
+  assert.equal(acRes.status, 200);
+  assert.match(await acRes.text(), /<clientConfig/);
+
+  // 6) 撤销授权码后立即失效
+  await api(alice, 'DELETE', `/services/keys/${created.id}`);
+  assert.equal((await verifyProtocolAuth(alice.address, created.key, 'imap')).ok, false);
+  await api(alice, 'PUT', '/services/config', { pop3Enabled: true, requireAppPassword: false });
+});
+
+test('v1.2.0 读信更多操作：置顶排序、往来邮件、原文与 EML 导出、拒收与举报', async () => {
+  const m1 = storeMessage(alice.id, {
+    fromName: 'QYYCDN', fromAddr: 'notify@qyycdn.test', toAddrs: alice.address,
+    subject: 'First Notice', bodyText: 'Hello 1', rawEml: 'From: notify@qyycdn.test\r\nSubject: First Notice\r\n\r\nHello 1',
+    date: Date.now() - 60_000, size: 80,
+  }, [], { skipFilters: true });
+  const m2 = storeMessage(alice.id, {
+    fromName: 'Other', fromAddr: 'other@example.test', toAddrs: alice.address,
+    subject: 'Newer Mail', bodyText: 'Hello 2', date: Date.now(), size: 80,
+  }, [], { skipFilters: true });
+
+  // 置顶旧邮件 m1，应排在 m2 之前
+  await api(alice, 'POST', `/messages/${m1}/flags`, { is_pinned: true });
+  const list = await api(alice, 'GET', '/messages');
+  assert.equal(list.messages[0].id, m1);
+  assert.equal(list.messages[0].is_pinned, 1);
+
+  // 往来邮件筛选
+  const corr = await api(alice, 'GET', `/messages?correspondent=${encodeURIComponent('notify@qyycdn.test')}`);
+  assert.ok(corr.messages.some(x => x.id === m1));
+  assert.ok(!corr.messages.some(x => x.id === m2));
+
+  // 查看原文 & 导出 EML
+  const raw = await api(alice, 'GET', `/messages/${m1}/raw`);
+  assert.match(raw.raw, /Subject: First Notice/);
+  const emlRes = await fetch(`http://127.0.0.1:${web.address().port}/api/messages/${m1}/eml`, { headers: { Authorization: 'Bearer ' + alice.token } });
+  assert.equal(emlRes.status, 200);
+  assert.match(emlRes.headers.get('content-type'), /message\/rfc822/);
+  assert.match(await emlRes.text(), /Hello 1/);
+
+  // 拒收发件人：加入黑名单并移入垃圾邮件
+  const blk = await api(alice, 'POST', `/messages/${m1}/block`);
+  assert.equal(blk.blocked, 'notify@qyycdn.test');
+  assert.equal(folderOf(m1), 'junk');
+
+  // 举报邮件：移入垃圾邮件并写审计日志
+  await api(alice, 'POST', `/messages/${m2}/report`);
+  assert.equal(folderOf(m2), 'junk');
+  assert.ok(q.get("SELECT id FROM audit_logs WHERE action = 'mail.report_abuse' AND detail LIKE ?", `%msg#${m2}%`));
+});
+
+test('v1.2.0 管理员附件存储：过期策略、自动清理、全站附件列表/预览/删除', async () => {
+  // 上传 2 个附件：1 个设为 10 天前（过期），1 个设为今天（未过期）
+  const aOld = await api(alice, 'POST', '/attachments', { filename: 'old-report.txt', contentType: 'text/plain', data: Buffer.from('expired-body').toString('base64') });
+  const aNew = await api(bob, 'POST', '/attachments', { filename: 'fresh-note.txt', contentType: 'text/plain', data: Buffer.from('fresh-body').toString('base64') });
+  const oldRow = q.get('SELECT * FROM attachments WHERE id = ?', aOld.id);
+  const newRow = q.get('SELECT * FROM attachments WHERE id = ?', aNew.id);
+  q.run('UPDATE attachments SET created_at = ? WHERE id = ?', Date.now() - 10 * 86400_000, aOld.id);
+
+  // 非管理员无权访问
+  await api(bob, 'GET', '/admin/attachments', undefined, 403);
+
+  // 设置 7 天过期策略，校验统计与列表
+  const ret = await api(admin, 'PUT', '/admin/storage/retention', { retentionDays: 7 });
+  assert.equal(ret.retentionDays, 7);
+  assert.ok(ret.stats.expiredCount >= 1);
+
+  const list = await api(admin, 'GET', '/admin/attachments?q=old-report');
+  assert.equal(list.attachments.length, 1);
+  assert.equal(list.attachments[0].id, aOld.id);
+  assert.equal(list.attachments[0].is_expired, true);
+
+  // 管理员预览附件
+  const pv = await fetch(`http://127.0.0.1:${web.address().port}/api/admin/attachments/${aOld.id}/preview`, { headers: { Authorization: 'Bearer ' + admin.token } });
+  assert.equal(pv.status, 200);
+  assert.equal(await pv.text(), 'expired-body');
+
+  // 立即清理过期附件：oldRow 物理文件被删除，newRow 完好保留
+  const purged = await api(admin, 'POST', '/admin/storage/purge-expired');
+  assert.ok(purged.purged >= 1);
+  assert.equal(q.get('SELECT id FROM attachments WHERE id = ?', aOld.id), undefined);
+  assert.ok(!fs.existsSync(oldRow.path));
+  assert.ok(fs.existsSync(newRow.path));
+
+  // 管理员手动删除单个附件：物理文件立即删除
+  const delRes = await api(admin, 'DELETE', `/admin/attachments/${aNew.id}`);
+  assert.equal(delRes.deleted, 1);
+  assert.ok(!fs.existsSync(newRow.path));
+
+  // 恢复为永久保存（0）
+  const perm = await api(admin, 'PUT', '/admin/storage/retention', { retentionDays: 0 });
+  assert.equal(perm.retentionDays, 0);
+  assert.equal(perm.stats.expiredCount, 0);
 });

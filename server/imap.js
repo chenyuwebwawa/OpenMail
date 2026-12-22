@@ -5,7 +5,7 @@ import net from 'node:net';
 import fs from 'node:fs';
 import { once } from 'node:events';
 import tls from 'node:tls';
-import bcrypt from 'bcryptjs';
+import { verifyProtocolAuth } from './util/protocol-auth.js';
 import mailparser from 'mailparser';
 import { db, q, now } from './db.js';
 import { config } from './config.js';
@@ -211,7 +211,7 @@ export class ImapSession {
           this.socket.end();
           return;
         case 'ID':
-          this.write(`* ID ("name" "OpenMail" "version" "1.1.0")`);
+          this.write(`* ID ("name" "OpenMail" "version" "1.2.0")`);
           return ok('ID completed');
         case 'LOGIN': {
           if (this.user) return no('Already authenticated');
@@ -299,15 +299,11 @@ export class ImapSession {
   }
 
   doAuth(tag, username, password, ok, no) {
-    const uname = String(username).toLowerCase().trim();
-    const fullAddr = uname.includes('@') ? uname : `${uname}@${config.primaryDomain}`;
-    const user = q.get('SELECT * FROM users WHERE address = ? OR address = ?', fullAddr, uname);
-    if (!user || user.status === 'banned') return no('[AUTHENTICATIONFAILED] Authentication failed');
-    bcrypt.compare(String(password), user.password_hash).then(match => {
-      if (!match) return no('[AUTHENTICATIONFAILED] Authentication failed');
-      this.user = user;
+    verifyProtocolAuth(username, password, 'imap').then(res => {
+      if (!res.ok) return no('[AUTHENTICATIONFAILED] Authentication failed');
+      this.user = res.user;
       ok(`[CAPABILITY ${CAPABILITIES.join(' ')}] Authenticated`);
-    });
+    }).catch(() => no('[AUTHENTICATIONFAILED] Authentication failed'));
   }
 
   cmdList(tag, ok) {

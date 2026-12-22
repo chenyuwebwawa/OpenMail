@@ -1,6 +1,6 @@
 {
   "name": "openmail",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "OpenMail - 自托管开源邮件服务器套件：SMTP/IMAP/POP3/JMAP-ready、Webmail、管理后台、多域名、DKIM、反垃圾",
   "type": "module",
   "main": "server/index.js",

@@ -183,7 +183,7 @@ export function storeMessage(userId, meta, attachments = [], opts = {}) {
 // 列表不需要正文和可能包含数十 MiB 附件的 MIME 报文。
 const listColumns = `m.id, m.user_id, m.folder_id, m.thread_id, m.uid, m.message_id,
   m.from_name, m.from_addr, m.to_addrs, m.cc_addrs, m.subject, m.snippet, m.size,
-  m.is_read, m.is_starred, m.is_answered, m.is_forwarded, m.is_draft, m.has_attachments,
+  m.is_read, m.is_starred, m.is_pinned, m.is_answered, m.is_forwarded, m.is_draft, m.has_attachments,
   m.spam_score, m.spam_reason, CASE WHEN m.auth_results LIKE '%undefined=undefined%'
     THEN 'unavailable' ELSE m.auth_results END AS auth_results,
   m.delivered_at, m.scheduled_at, m.send_status, m.send_error`;
@@ -198,7 +198,7 @@ export function listMessages(userId, folderId, { offset = 0, limit = 50, q: sear
   }
   if (starred) sql += ' AND m.is_starred = 1';
   if (unread) sql += ' AND m.is_read = 0';
-  sql += ' ORDER BY COALESCE(m.scheduled_at, m.delivered_at) DESC LIMIT ? OFFSET ?';
+  sql += ' ORDER BY m.is_pinned DESC, COALESCE(m.scheduled_at, m.delivered_at) DESC LIMIT ? OFFSET ?';
   args.push(limit, offset);
   return q.all(sql, ...args);
 }
@@ -222,6 +222,54 @@ export function searchAllFolders(userId, search, limit = 100) {
      ORDER BY m.delivered_at DESC LIMIT ?`,
     userId, like, like, like, like, like, limit
   );
+}
+
+export function searchCorrespondence(userId, email, limit = 150) {
+  const clean = String(email || '').trim().toLowerCase().replace(/^.*<([^>]+)>.*$/, '$1');
+  if (!clean) return [];
+  const like = `%${clean}%`;
+  return q.all(
+    `SELECT ${listColumns}, f.name AS folder_name, f.type AS folder_type FROM messages m
+     JOIN folders f ON f.id = m.folder_id
+     WHERE m.user_id = ? AND f.type != 'trash'
+       AND (LOWER(m.from_addr) = ? OR LOWER(m.to_addrs) LIKE ? OR LOWER(m.cc_addrs) LIKE ?)
+     ORDER BY m.delivered_at DESC LIMIT ?`,
+    userId, clean, like, like, limit
+  );
+}
+
+export function getMessageRaw(userId, id) {
+  const m = q.get(
+    `SELECT id, subject, from_name, from_addr, to_addrs, cc_addrs, message_id, in_reply_to, refs,
+            delivered_at, body_text, body_html, raw_eml, raw_path, size
+     FROM messages WHERE id = ? AND user_id = ?`,
+    id, userId
+  );
+  if (!m) return null;
+  if (m.raw_path && fs.existsSync(m.raw_path)) {
+    const stat = fs.statSync(m.raw_path);
+    return { subject: m.subject, file: m.raw_path, size: stat.size };
+  }
+  if (m.raw_eml) {
+    const buf = Buffer.from(m.raw_eml, 'utf8');
+    return { subject: m.subject, buffer: buf, size: buf.length };
+  }
+  const from = m.from_name ? `"${String(m.from_name).replace(/"/g, '\\"')}" <${m.from_addr}>` : (m.from_addr || '');
+  const isHtml = !!(m.body_html && !m.body_text);
+  const headers = [
+    `From: ${from}`,
+    m.to_addrs ? `To: ${m.to_addrs}` : null,
+    m.cc_addrs ? `Cc: ${m.cc_addrs}` : null,
+    `Subject: ${m.subject || '(no subject)'}`,
+    `Date: ${new Date(m.delivered_at || Date.now()).toUTCString()}`,
+    m.message_id ? `Message-ID: ${m.message_id}` : null,
+    m.in_reply_to ? `In-Reply-To: ${m.in_reply_to}` : null,
+    m.refs ? `References: ${m.refs}` : null,
+    'MIME-Version: 1.0',
+    `Content-Type: ${isHtml ? 'text/html' : 'text/plain'}; charset=utf-8`,
+  ].filter(Boolean).join('\r\n');
+  const buf = Buffer.from(headers + '\r\n\r\n' + (isHtml ? m.body_html : (m.body_text || '')), 'utf8');
+  return { subject: m.subject, buffer: buf, size: buf.length };
 }
 
 // ---------- 批量操作 ----------
@@ -292,6 +340,7 @@ export function setFlags(userId, ids, flags) {
   const args = [];
   if ('is_read' in flags) { sets.push('is_read = ?'); args.push(flags.is_read ? 1 : 0); }
   if ('is_starred' in flags) { sets.push('is_starred = ?'); args.push(flags.is_starred ? 1 : 0); }
+  if ('is_pinned' in flags) { sets.push('is_pinned = ?'); args.push(flags.is_pinned ? 1 : 0); }
   if ('is_answered' in flags) { sets.push('is_answered = ?'); args.push(flags.is_answered ? 1 : 0); }
   if ('is_forwarded' in flags) { sets.push('is_forwarded = ?'); args.push(flags.is_forwarded ? 1 : 0); }
   if (!sets.length) return;

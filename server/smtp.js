@@ -1,6 +1,6 @@
 // SMTP 服务：MX 收信(25) + Submission 发信(587, SASL 认证) + SMTPS(465 隐式 TLS)
 import { SMTPServer } from 'smtp-server';
-import bcrypt from 'bcryptjs';
+import { verifyProtocolAuth } from './util/protocol-auth.js';
 import { parseMessage, receiveData, releaseSpool } from './mail/spool.js';
 import { persistAttachment } from './mail/storage.js';
 import { db, q, now, audit } from './db.js';
@@ -165,14 +165,10 @@ export function startSMTPServers(host) {
       get size() { return smtpMaxBytes(); },
       allowInsecureAuth: true, // 开发环境自签证书时允许明文认证；生产建议启用外部 TLS 后关闭
       onAuth(auth, session, cb) {
-        const username = String(auth.username || '').toLowerCase().trim();
-        const fullAddr = username.includes('@') ? username : `${username}@${config.primaryDomain}`;
-        const user = q.get('SELECT * FROM users WHERE address = ? OR address = ?', fullAddr, username);
-        if (!user || user.status === 'banned') return cb(new Error('认证失败：用户不存在或已禁用'));
-        bcrypt.compare(String(auth.password || ''), user.password_hash).then(match => {
-          if (!match) return cb(new Error('认证失败：密码错误'));
-          cb(null, { user });
-        });
+        verifyProtocolAuth(auth.username, auth.password, 'smtp').then(res => {
+          if (!res.ok) return cb(new Error('认证失败：' + res.reason));
+          cb(null, { user: res.user });
+        }).catch(() => cb(new Error('认证失败')));
       },
       onRcptTo(address, session, cb) {
         if (!session.user) return cb(new Error('需要认证'));

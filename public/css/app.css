@@ -425,6 +425,39 @@ textarea.input { resize: vertical; min-height: 70px; }
 .m-back { display: none !important; }
 .m-folders { display: none !important; }
 
+/* 阅读页更多操作菜单、上下封导航与置顶 */
+.read-toolbar .rt-right { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.read-nav-btn { display: inline-flex; align-items: center; gap: 3px; font-size: 12.5px; }
+.more-menu { position: fixed; z-index: 260; min-width: 224px; max-width: 300px; background: var(--bg-panel); border: 1px solid var(--border); border-radius: 11px; box-shadow: 0 12px 32px rgba(15, 23, 42, .16); padding: 6px 0; font-size: 13.5px; }
+.more-menu button { width: 100%; border: none; background: none; color: var(--text); text-align: left; padding: 9px 16px; cursor: pointer; display: flex; align-items: center; gap: 10px; font-size: 13.5px; transition: background .12s; }
+.more-menu button:hover { background: var(--bg-hover); }
+.more-menu button svg { width: 15px; height: 15px; color: var(--text-2); flex-shrink: 0; }
+.more-menu button.danger { color: var(--danger); }
+.more-menu button.danger svg { color: var(--danger); }
+.more-menu .more-sep { height: 1px; background: var(--border); margin: 5px 0; }
+.pin-badge { color: var(--primary); display: inline-flex; align-items: center; }
+.pin-badge svg { width: 13px; height: 13px; }
+.msg-item.pinned { background: color-mix(in srgb, var(--primary) 4%, transparent); }
+.corr-banner { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 14px; background: color-mix(in srgb, var(--primary) 9%, transparent); border-bottom: 1px solid var(--border); font-size: 12.5px; color: var(--text); }
+.corr-banner b { color: var(--primary); }
+
+/* 客户端与服务协议卡片 */
+.svc-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; margin-top: 12px; }
+.svc-card { border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; background: var(--bg-panel); display: flex; flex-direction: column; gap: 9px; }
+.svc-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.svc-head h4 { margin: 0; font-size: 14px; display: flex; align-items: center; gap: 7px; }
+.svc-kv { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12.5px; color: var(--text-2); }
+.svc-kv code { background: var(--bg-hover); padding: 2px 7px; border-radius: 5px; font-size: 12px; color: var(--text); word-break: break-all; max-width: 72%; }
+.scope-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+.scope-chip { display: inline-flex; align-items: center; gap: 5px; padding: 5px 10px; border: 1px solid var(--border); border-radius: 7px; font-size: 12.5px; cursor: pointer; background: var(--bg-panel); }
+.scope-chip input { accent-color: var(--primary); }
+
+/* 附件预览弹窗 */
+.att-preview-box { background: var(--bg-hover); border-radius: 10px; padding: 14px; text-align: center; max-height: 62vh; overflow: auto; }
+.att-preview-box img { max-width: 100%; max-height: 56vh; border-radius: 6px; object-fit: contain; }
+.att-preview-box iframe { width: 100%; height: 56vh; border: none; border-radius: 6px; background: #fff; }
+.att-preview-box pre { text-align: left; margin: 0; font-size: 12px; line-height: 1.65; white-space: pre-wrap; word-break: break-all; font-family: ui-monospace, monospace; }
+
 /* ---------- 移动端适配（≤768px：单栏 + 底部标签栏） ---------- */
 @media (max-width: 768px) {
   .app-shell { flex-direction: column; }
