@@ -303,7 +303,7 @@ location /
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_set_header REMOTE-HOST $remote_addr;
     proxy_http_version 1.1;
-    client_max_body_size 30m;      # 附件上传上限，小于 OpenMail 的 25MB 会被 413
+    client_max_body_size 30m;      # 按后台的网页单个附件上限调整
 }
 ```
 
@@ -482,7 +482,7 @@ OM_RELAY_PASS=你的密码或APIKey
 
 ### 升级 OpenMail
 
-一键更新（自动：备份数据 → 快照运行数据 → 拉取最新代码 → 装依赖 → 重启）：
+可在管理员后台「程序更新」中检查并更新。Git + systemd 部署也可使用以下脚本，更新前会备份数据库。
 
 ```bash
 cd /opt/openmail && bash scripts/update.sh
@@ -491,12 +491,12 @@ cd /opt/openmail && bash scripts/update.sh
 bash scripts/update.sh --check
 ```
 
-手动更新（等价操作）：
+手动更新前请先备份数据库、密钥和附件，确认上游未修改运行目录。
 
 ```bash
 cd /opt/openmail
-git pull
-npm install --omit=dev          # 有依赖变更时需要
+git pull --ff-only
+npm ci --omit=dev          # 有依赖变更时需要
 systemctl restart openmail
 ```
 

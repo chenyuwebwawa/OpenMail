@@ -2,13 +2,16 @@
 // 支持：LOGIN/AUTHENTICATE PLAIN/STARTTLS、SELECT/EXAMINE、LIST、FETCH(BODY/ENVELOPE/FLAGS...)、
 //       STORE、SEARCH、COPY/MOVE、APPEND、EXPUNGE、IDLE、UID 命令族
 import net from 'node:net';
+import fs from 'node:fs';
+import { once } from 'node:events';
 import tls from 'node:tls';
 import bcrypt from 'bcryptjs';
 import mailparser from 'mailparser';
-import { q, now } from './db.js';
+import { db, q, now } from './db.js';
 import { config } from './config.js';
 import { getTLSContext } from './util/tlsutil.js';
-import { mailEvents, storeMessage, saveAttachmentBuffer } from './mail/mailstore.js';
+import { persistAttachment } from './mail/storage.js';
+import { mailEvents, storeMessage, deleteForever, quotaExceeded } from './mail/mailstore.js';
 
 const { simpleParser } = mailparser;
 
@@ -73,18 +76,22 @@ function tryExtractCommand(buf) {
 }
 
 // 序列号集合解析 "1:5,7,9:*"
-function parseSeqSet(str, total) {
-  const out = [];
-  for (const part of String(str).split(',')) {
-    let [a, b] = part.split(':');
-    a = a === '*' ? total : parseInt(a);
-    if (b === undefined) b = a;
-    else b = b === '*' ? total : parseInt(b);
-    if (isNaN(a) || isNaN(b)) continue;
-    if (a > b) [a, b] = [b, a];
-    for (let n = a; n <= b; n++) if (n >= 1 && n <= total) out.push(n);
-  }
-  return [...new Set(out)];
+function inSet(set, value, last) {
+  return String(set).split(',').some(part => {
+    if (!/^(\*|\d+)(?::(\*|\d+))?$/.test(part)) return false;
+    const [a, b = a] = part.split(':').map(v => v === '*' ? last : Number(v));
+    return value >= Math.min(a, b) && value <= Math.max(a, b);
+  });
+}
+
+// UID 在删除、移动后会有空洞，不能直接当作列表序号。
+function messageSequences(set, rows, byUid) {
+  const last = byUid ? rows.at(-1)?.uid : rows.length;
+  const seqs = [];
+  rows.forEach((row, i) => {
+    if (inSet(set, byUid ? row.uid : i + 1, last)) seqs.push(i + 1);
+  });
+  return seqs;
 }
 
 function imapQuote(s) {
@@ -148,7 +155,7 @@ function splitRaw(raw) {
 }
 
 // ---------------- 会话 ----------------
-class ImapSession {
+export class ImapSession {
   constructor(socket) {
     this.socket = socket;
     this.buffer = Buffer.alloc(0);
@@ -204,7 +211,7 @@ class ImapSession {
           this.socket.end();
           return;
         case 'ID':
-          this.write(`* ID ("name" "OpenMail" "version" "1.0")`);
+          this.write(`* ID ("name" "OpenMail" "version" "1.1.0")`);
           return ok('ID completed');
         case 'LOGIN': {
           if (this.user) return no('Already authenticated');
@@ -265,12 +272,10 @@ class ImapSession {
         case 'SEARCH': return this.cmdSearch(tag, tokens, ok, no, false);
         case 'COPY': return this.cmdCopy(tag, tokens, ok, no, false, false);
         case 'MOVE': return this.cmdCopy(tag, tokens, ok, no, false, true);
-        case 'EXPUNGE': return this.cmdExpunge(tag, ok);
+        case 'EXPUNGE': return this.cmdExpunge(ok, no);
         case 'CLOSE': {
-          q.run('UPDATE messages SET imap_deleted = 1 WHERE ...'); // noop guard
-          if (this.selected) {
-            q.run('DELETE FROM messages WHERE user_id = ? AND folder_id = ? AND imap_deleted = 1', this.user.id, this.selected.folderId);
-          }
+          if (!this.selected) return no('No mailbox selected');
+          if (!this.selected.readOnly) this.cmdExpunge(() => {}, no, true);
           this.selected = null;
           return ok('CLOSE completed');
         }
@@ -380,7 +385,8 @@ class ImapSession {
     if (!lit) return no('Missing literal');
     const flagTokens = tokens.filter(t => t.type === 'atom' && t.value.startsWith('\\'));
     const raw = lit.value;
-    simpleParser(raw).then(parsed => {
+    if (quotaExceeded(this.user.id, raw.length)) return no('[OVERQUOTA] Mailbox full');
+    return simpleParser(raw, { keepCidLinks: true }).then(async parsed => {
       const meta = {
         fromName: parsed.from?.value?.[0]?.name || '', fromAddr: parsed.from?.value?.[0]?.address || '',
         toAddrs: (parsed.to?.value || []).map(v => v.address).join(', '),
@@ -391,10 +397,8 @@ class ImapSession {
         date: parsed.date ? parsed.date.getTime() : now(), spamScore: 0, authResults: 'appended',
         size: raw.length,
       };
-      const atts = (parsed.attachments || []).map(a => {
-        const saved = saveAttachmentBuffer(this.user.id, a.filename, a.contentType, a.content, a.cid);
-        return { ...saved, isInline: !!a.related };
-      });
+      const atts = [];
+      for (const a of parsed.attachments) atts.push(await persistAttachment(this.user.id, a));
       const id = storeMessage(this.user.id, meta, atts, {
         folderId: folder.id, skipFilters: true,
         isRead: flagTokens.some(t => /seen/i.test(t.value)),
@@ -408,12 +412,11 @@ class ImapSession {
     });
   }
 
-  cmdFetch(tag, tokens, ok, no, byUid) {
+  async cmdFetch(tag, tokens, ok, no, byUid) {
     if (!this.selected) return no('No mailbox selected');
     const set = tokens[0]?.value;
     const msgs = this.orderedMessages(this.selected.folderId);
-    const total = msgs.length;
-    const seqs = parseSeqSet(set, total);
+    const seqs = messageSequences(set, msgs, byUid);
     if (!seqs.length) return ok('FETCH completed (no messages)');
 
     // fetch 项：处理括号包裹与单项
@@ -453,6 +456,30 @@ class ImapSession {
             spec = buf2.trim();
           }
           i++; // 跳过 ]
+          if (m.raw_path) {
+            const length = (await fs.promises.stat(m.raw_path)).size;
+            let start = 0;
+            let label = name.toUpperCase() === 'RFC822' ? 'RFC822' : `BODY[${spec}]`;
+            if (spec) {
+              const file = await fs.promises.open(m.raw_path, 'r');
+              const buf = Buffer.alloc(Math.min(length, 1024 * 1024 + 4));
+              try { await file.read(buf, 0, buf.length, 0); } finally { await file.close(); }
+              const { header, body } = splitRaw(buf);
+              if (/^HEADER/i.test(spec)) {
+                const fields = spec.match(/HEADER\.FIELDS\s*\(([^)]*)\)/i)?.[1]?.toUpperCase().split(/\s+/);
+                const lines = header.toString('utf8').split(/\r?\n(?![ \t])/);
+                const result = Buffer.from(lines.filter(l => !fields || fields.includes(l.split(':')[0].toUpperCase())).join('\r\n') + '\r\n\r\n');
+                parts.push({ head: `${label} {${result.length}}\r\n`, buf: result });
+                i++;
+                continue;
+              }
+              start = buf.length - body.length;
+            }
+            if (!peek) markSeen = true;
+            parts.push({ head: `${label} {${length - start}}\r\n`, file: m.raw_path, start });
+            i++;
+            continue;
+          }
           const rawBuf = m.raw_eml ? Buffer.from(m.raw_eml, 'utf8') : Buffer.from(buildEmlFromRow(m), 'utf8');
           if (!peek) markSeen = true;
           if (!spec) {
@@ -497,6 +524,7 @@ class ImapSession {
         }
         i++;
       }
+      if (byUid && !parts.some(p => typeof p === 'string' && p.startsWith('UID '))) parts.push(`UID ${m.uid}`);
       if (markSeen && !m.is_read && !this.selected.readOnly) {
         q.run('UPDATE messages SET is_read = 1 WHERE id = ?', m.id);
         m.is_read = 1;
@@ -512,7 +540,12 @@ class ImapSession {
         if (typeof p === 'string') { line += p; continue; }
         line += p.head;
         this.socket.write(line);
-        this.socket.write(p.buf);
+        if (p.file) {
+          for await (const chunk of fs.createReadStream(p.file, { start: p.start })) {
+            if (this.socket.destroyed) return;
+            if (!this.socket.write(chunk)) await once(this.socket, 'drain');
+          }
+        } else this.socket.write(p.buf);
         line = '';
       }
       this.socket.write(line + ')\r\n');
@@ -523,6 +556,7 @@ class ImapSession {
   cmdStore(tag, tokens, ok, no, byUid) {
     if (!this.selected) return no('No mailbox selected');
     const set = tokens[0]?.value;
+    if (this.selected.readOnly) return no('Read-only mailbox');
     const op = (tokens[1]?.value || '').toUpperCase();
     const flagTokens = [];
     for (let i = 2; i < tokens.length; i++) {
@@ -530,7 +564,7 @@ class ImapSession {
       if (t.type === 'atom') flagTokens.push(t.value);
     }
     const msgs = this.orderedMessages(this.selected.folderId);
-    const seqs = parseSeqSet(set, msgs.length);
+    const seqs = messageSequences(set, msgs, byUid);
     const silent = op.endsWith('.SILENT');
     const mode = op.replace('.SILENT', '');
     const flagMap = { '\\SEEN': 'is_read', '\\FLAGGED': 'is_starred', '\\ANSWERED': 'is_answered', '\\DELETED': 'imap_deleted', '\\DRAFT': 'is_draft' };
@@ -568,7 +602,11 @@ class ImapSession {
   cmdSearch(tag, tokens, ok, no, byUid) {
     if (!this.selected) return no('No mailbox selected');
     const msgs = this.orderedMessages(this.selected.folderId);
-    const rows = msgs.map((r, idx) => ({ seq: idx + 1, ...q.get('SELECT * FROM messages WHERE id = ?', r.id) })).filter(m => m.id);
+    // SEARCH 不需要加载可能包含大附件的原始 MIME。
+    const lookup = db.prepare(`SELECT id, uid, message_id, from_addr, from_name, to_addrs, cc_addrs, bcc_addrs,
+      subject, body_text, is_read, is_starred, is_answered, imap_deleted, is_draft, delivered_at, size
+      FROM messages WHERE id = ? AND user_id = ?`);
+    const rows = msgs.map((r, idx) => ({ seq: idx + 1, ...lookup.get(r.id, this.user.id) })).filter(m => m.id);
     const matched = searchFilter(rows, tokens.slice(0), byUid);
     this.write(`* SEARCH ${matched.join(' ')}`.trimEnd());
     ok('SEARCH completed');
@@ -580,11 +618,16 @@ class ImapSession {
     const dest = this.resolveMailbox(tokens[1]?.value ?? '');
     if (!dest) return no('Target mailbox does not exist');
     const msgs = this.orderedMessages(this.selected.folderId);
-    const seqs = parseSeqSet(set, msgs.length);
+    const seqs = messageSequences(set, msgs, byUid);
+    if (isMove && this.selected.readOnly) return no('Read-only mailbox');
+    if (!isMove && seqs.length) {
+      const total = seqs.reduce((sum, seq) => sum + q.get('SELECT size FROM messages WHERE id = ?', msgs[seq - 1].id).size, 0);
+      if (quotaExceeded(this.user.id, total)) return no('[OVERQUOTA] Mailbox full');
+    }
     const copyCols = ['user_id', 'thread_id', 'message_id', 'in_reply_to', 'refs', 'from_name', 'from_addr',
       'to_addrs', 'cc_addrs', 'bcc_addrs', 'reply_to', 'subject', 'snippet', 'body_text', 'body_html',
-      'raw_eml', 'size', 'is_read', 'is_starred', 'is_answered', 'is_forwarded', 'is_draft',
-      'has_attachments', 'spam_score', 'auth_results', 'delivered_at'];
+      'raw_eml', 'raw_path', 'size', 'is_read', 'is_starred', 'is_answered', 'is_forwarded', 'is_draft',
+      'has_attachments', 'spam_score', 'spam_reason', 'auth_results', 'delivered_at'];
     for (const seq of seqs) {
       const row = msgs[seq - 1];
       const m = q.get('SELECT * FROM messages WHERE id = ?', row.id);
@@ -596,22 +639,29 @@ class ImapSession {
         const uid = nextUid(dest.id);
         const cols = [...copyCols, 'folder_id', 'uid'];
         const vals = copyCols.map(c => m[c]);
-        q.run(`INSERT INTO messages(${cols.join(',')}) VALUES(${cols.map(() => '?').join(',')})`,
+        const copy = q.run(`INSERT INTO messages(${cols.join(',')}) VALUES(${cols.map(() => '?').join(',')})`,
           ...vals, dest.id, uid);
+        q.run(`INSERT INTO attachments(message_id, user_id, filename, content_type, size, path, content_id, is_inline, created_at)
+          SELECT ?, user_id, filename, content_type, size, path, content_id, is_inline, created_at
+          FROM attachments WHERE message_id = ? AND user_id = ?`, copy.lastInsertRowid, m.id, this.user.id);
+        q.run('UPDATE users SET used_bytes = used_bytes + ? WHERE id = ?', m.size, this.user.id);
       }
     }
     ok(isMove ? 'MOVE completed' : 'COPY completed');
   }
 
-  cmdExpunge(tag, ok) {
+  cmdExpunge(ok, no, silent = false) {
     if (!this.selected) return no('No mailbox selected');
-    const msgs = this.orderedMessages(this.selected.folderId).map((r, i) => ({ seq: i + 1, id: r.id }));
-    const toDelete = q.all('SELECT id FROM messages WHERE user_id = ? AND folder_id = ? AND imap_deleted = 1', this.user.id, this.selected.folderId);
-    const delIds = new Set(toDelete.map(d => d.id));
-    for (const m of [...msgs].reverse()) {
-      if (delIds.has(m.id)) this.write(`* ${m.seq} EXPUNGE`);
+    if (this.selected.readOnly) return no('Read-only mailbox');
+    const msgs = this.orderedMessages(this.selected.folderId);
+    const ids = q.all('SELECT id FROM messages WHERE user_id = ? AND folder_id = ? AND imap_deleted = 1', this.user.id, this.selected.folderId).map(row => row.id);
+    const deleted = new Set(ids);
+    for (let i = 0; i < ids.length; i += 500) deleteForever(this.user.id, ids.slice(i, i + 500));
+    if (!silent) {
+      for (let i = msgs.length - 1; i >= 0; i--) {
+        if (deleted.has(msgs[i].id)) this.write(`* ${i + 1} EXPUNGE`);
+      }
     }
-    q.run('DELETE FROM messages WHERE user_id = ? AND folder_id = ? AND imap_deleted = 1', this.user.id, this.selected.folderId);
     ok('EXPUNGE completed');
   }
 
@@ -629,7 +679,8 @@ class ImapSession {
         cont(extracted.tokens.map(t => t.value).join(' '));
         continue;
       }
-      this.handle(extracted.tokens).catch(e => console.error('[imap]', e));
+      this.commands = (this.commands || Promise.resolve()).then(() => this.handle(extracted.tokens))
+        .catch(e => { console.error('[imap]', e.message); this.socket.destroy(); });
     }
   }
 }
@@ -710,15 +761,13 @@ function searchFilter(rows, tokens, byUid) {
         }
         case 'UID': {
           const setStr = args[i + 1] || '';
-          const uids = parseSeqSet(setStr, rows.length ? Math.max(...rows.map(r => r.uid)) : 0);
-          result = uids.includes(m.uid);
+          result = inSet(setStr, m.uid, rows.at(-1)?.uid);
           i += 2; break;
         }
         case '(': case ')': i++; break;
         default:
           if (/^[\d:,*]+$/.test(args[i])) {
-            const seqs = parseSeqSet(args[i], rows.length);
-            result = seqs.includes(m.seq);
+            result = inSet(args[i], m.seq, rows.length);
             i++;
           } else i++;
       }

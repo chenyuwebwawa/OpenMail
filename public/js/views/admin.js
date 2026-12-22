@@ -21,6 +21,8 @@ export async function render(main) {
           <button data-s="queue">${t('admin.queue')}</button>
           <button data-s="blacklist">${t('admin.blacklist')}</button>
           <button data-s="audit">${t('admin.audit')}</button>
+          <button data-s="storage">${t('storage.title')}</button>
+          <button data-s="update">${t('update.title')}<span id="update-dot"></span></button>
           <button data-s="sys">${t('admin.sys')}</button>
         </div>
         <div id="adm-body" style="flex:1;min-width:0"></div>
@@ -33,13 +35,17 @@ export async function render(main) {
   }));
   main.querySelector('#adm-refresh').addEventListener('click', renderSection);
   renderSection();
+  API.get('/admin/update').then(info => {
+    const dot = main.querySelector('#update-dot');
+    if (dot && info.available) dot.textContent = ' ●';
+  }).catch(() => {});
 }
 
 function renderSection() {
   const el = document.getElementById('adm-body');
   el.innerHTML = '<div class="spinner"></div>';
   ({ dashboard: dashView, users: usersView, domains: domainsView, aliases: aliasesView,
-     queue: queueView, blacklist: blView, audit: auditView, sys: sysView }[section])(el);
+     queue: queueView, blacklist: blView, audit: auditView, storage: storageView, update: updateView, sys: sysView }[section])(el);
 }
 
 // ---------- 仪表盘 ----------
@@ -101,7 +107,7 @@ async function usersView(el) {
           <td>${u.totp_enabled ? '<span class="badge badge-green">ON</span>' : '<span class="badge">OFF</span>'}</td>
           <td style="font-size:12px">${u.last_login_at ? fmtFull(u.last_login_at) : '-'}</td>
           <td style="white-space:nowrap">
-            <button class="btn btn-sm" data-edit='${JSON.stringify({ id: u.id, display_name: u.display_name, role: u.role, quota: Math.round(u.quota_bytes / 1048576) })}'>${t('users.edit')}</button>
+            <button class="btn btn-sm" data-edit='${esc(JSON.stringify({ id: u.id, display_name: u.display_name, role: u.role, quota: Math.round(u.quota_bytes / 1048576) }))}'>${t('users.edit')}</button>
             ${u.status === 'active'
               ? `<button class="btn btn-sm" data-ban="${u.id}">${t('users.ban')}</button>`
               : `<button class="btn btn-sm" data-unban="${u.id}">${t('users.unban')}</button>`}
@@ -121,7 +127,7 @@ async function usersView(el) {
           <div class="field"><label>${t('users.role')}</label><select class="input" id="nu-role">
             <option value="user">${t('users.role_user')}</option><option value="admin">${t('users.role_admin')}</option><option value="temp">${t('users.role_temp')}</option>
           </select></div>
-          <div class="field"><label>${t('users.quota')}</label><input class="input" id="nu-quota" type="number" value="1024"></div>
+          <div class="field"><label>${t('users.quota')}</label><input class="input" id="nu-quota" type="number" min="1" value="${r.defaultQuotaMB}"></div>
         </div>
         <div class="field"><label>${t('users.init_pwd')}</label><input class="input" id="nu-pass"></div>`,
       footer: `<button class="btn" data-close>${t('contacts.cancel')}</button><button class="btn btn-primary" id="nu-ok">${t('users.create')}</button>`,
@@ -132,7 +138,7 @@ async function usersView(el) {
           address: m.el.querySelector('#nu-addr').value.trim(),
           displayName: m.el.querySelector('#nu-name').value.trim(),
           role: m.el.querySelector('#nu-role').value,
-          quotaMB: parseInt(m.el.querySelector('#nu-quota').value) || 1024,
+          quotaMB: Number(m.el.querySelector('#nu-quota').value) || undefined,
           password: m.el.querySelector('#nu-pass').value || undefined,
         });
         m.close();
@@ -479,13 +485,133 @@ async function auditView(el, page = 1) {
   el.querySelector('#au-next')?.addEventListener('click', () => auditView(el, r.page + 1));
 }
 
+async function updateView(el) {
+  el.innerHTML = `<div class="card">
+    <div class="card-head"><h3>${t('update.title')}</h3><button class="btn btn-sm" id="update-check">${icon('refresh')} ${t('update.check')}</button></div>
+    <div class="card-body"><p id="update-status" role="status"></p><div class="field-hint" id="update-detail"></div>
+      <button id="update-apply" class="btn btn-primary" style="margin-top:16px" disabled>${t('update.apply')}</button>
+      <p class="field-hint">${t('update.hint')}</p>
+      <a href="https://github.com/chenyuwebwawa/OpenMail/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer">${t('update.notes')}</a>
+    </div></div>`;
+  const check = el.querySelector('#update-check');
+  const apply = el.querySelector('#update-apply');
+  const status = el.querySelector('#update-status');
+  const detail = el.querySelector('#update-detail');
+  let info;
+  async function refresh(force = false) {
+    check.disabled = apply.disabled = true;
+    status.textContent = t('update.checking');
+    try {
+      info = await API.get('/admin/update' + (force ? '?refresh=1' : ''));
+      status.textContent = info.error || t(info.applying ? 'update.running' : info.dirty ? 'update.dirty' : info.available ? 'update.available' : 'update.current');
+      detail.textContent = [info.current?.slice(0, 12), info.latest && '→ ' + info.latest.slice(0, 12), info.checkedAt && fmtFull(info.checkedAt)].filter(Boolean).join('  ');
+      apply.disabled = !!(info.applying || !info.available || info.dirty || info.error);
+      if (info.applying || (info.docker && force)) setTimeout(() => { if (status.isConnected) refresh(); }, 4500);
+    } catch (e) { status.textContent = e.message; }
+    finally { check.disabled = false; }
+  }
+  check.onclick = () => refresh(true);
+  apply.onclick = async () => {
+    const revision = info.latest;
+    apply.disabled = check.disabled = true;
+    status.textContent = t('update.running');
+    try { await API.post('/admin/update', { revision }); }
+    catch (e) { status.textContent = e.message; check.disabled = false; return; }
+    for (let i = 0; i < 240 && status.isConnected; i++) {
+      await new Promise(resolve => setTimeout(resolve, 4000));
+      try {
+        const result = await API.get('/admin/update');
+        if (!result.applying && result.current === revision) { location.reload(); return; }
+        if (result.error) { status.textContent = result.error; check.disabled = false; return; }
+      } catch { /* 服务重启期间继续轮询 */ }
+    }
+    check.disabled = false;
+    status.textContent = t('update.timeout');
+  };
+  await refresh();
+}
+
+async function storageView(el) {
+  const cfg = await API.get('/admin/storage');
+  const field = (key, label, initial = '', type = 'text') => `<div class="field">
+    <label for="storage-${key}">${t('storage.' + label)}</label>
+    <input class="input" id="storage-${key}" name="${key}" type="${type}" value="${esc(initial)}" autocomplete="${type === 'password' ? 'new-password' : 'off'}">
+  </div>`;
+  el.innerHTML = `<div class="card">
+    <div class="card-head"><h3>${t('storage.title')}</h3><span class="badge badge-blue">${cfg.type === 'local' ? t('storage.local') : cfg.type.toUpperCase()}</span></div>
+    <form class="card-body" id="storage-form">
+      <div class="field"><label for="storage-type">${t('storage.backend')}</label>
+        <select class="input" name="type" id="storage-type">
+          ${Object.entries({ local: t('storage.local'), oss: t('storage.oss'), s3: t('storage.s3'), ftps: 'FTPS (Explicit TLS)', ftp: 'FTP' }).map(([k,v]) => `<option value="${k}" ${k === cfg.type ? 'selected' : ''}>${v}</option>`).join('')}
+        </select>
+      </div>
+      <div id="storage-remote">
+        <div class="form-row">${field('endpoint', 'endpoint', cfg.endpoint)}${field('port', 'port', cfg.port || 21, 'number')}</div>
+        <div class="form-row">${field('bucket', 'bucket', cfg.bucket)}${field('region', 'region', cfg.region)}</div>
+        <div class="form-row">${field('user', 'user', cfg.user)}${field('secret', 'secret', '', 'password')}</div>
+        ${field('prefix', 'prefix', cfg.prefix ?? 'openmail')}
+        <p class="field-hint" id="storage-warning"></p>
+      </div>
+      <p class="field-hint">${t('storage.hint')}</p>
+      <div class="ai-actions" style="margin-top:16px">
+        <button class="btn" type="button" id="storage-test">${t('storage.test')}</button>
+        <button class="btn btn-primary" type="submit">${t('sys.save')}</button>
+        <span role="status"></span>
+      </div>
+    </form>
+  </div>`;
+  const form = el.querySelector('form');
+  const inputs = form.elements;
+  const status = form.querySelector('[role="status"]');
+  function display() {
+    const type = inputs.type.value;
+    const ftp = type.startsWith('ftp');
+    form.querySelector('#storage-remote').hidden = type === 'local';
+    inputs.port.parentElement.hidden = !ftp;
+    inputs.region.parentElement.hidden = type !== 's3';
+    inputs.bucket.parentElement.hidden = ftp;
+    inputs.endpoint.placeholder = ftp ? 'ftp.example.com' : type === 'oss' ? 'https://oss-cn-hangzhou.aliyuncs.com' : 'https://s3.example.com';
+    inputs.secret.placeholder = cfg.hasSecret && type === cfg.type ? t('storage.keep') : '';
+    form.querySelector('#storage-warning').textContent = type === 'ftp' ? t('storage.plain') : '';
+    status.textContent = '';
+  }
+  inputs.type.onchange = display;
+  display();
+  async function save(test) {
+    const body = Object.fromEntries(new FormData(form));
+    const buttons = form.querySelectorAll('button');
+    buttons.forEach(b => b.disabled = true);
+    status.textContent = t('update.checking');
+    try {
+      if (test) {
+        await API.post('/admin/storage/test', body);
+        status.textContent = t('storage.ok');
+      } else {
+        await API.put('/admin/storage', body);
+        toast(t('sys.saved'), 'ok');
+        if (form.isConnected) renderSection();
+      }
+    } catch (e) { status.textContent = e.message; }
+    finally { buttons.forEach(b => b.disabled = false); }
+  }
+  form.onsubmit = e => { e.preventDefault(); save(false); };
+  form.querySelector('#storage-test').onclick = () => save(true);
+}
+
 // ---------- 系统设置 ----------
 async function sysView(el) {
   const r = await API.get('/admin/settings');
   el.innerHTML = `
     <div class="card"><div class="card-head"><h3>${t('sys.general')}</h3></div><div class="card-body">
       <div class="field"><label>${t('sys.site_name')}</label><input class="input" id="ss-name" value="${esc(r.siteName)}"></div>
-      <div class="field"><label>${t('sys.attach_limit')}</label><input class="input" id="ss-attach" type="number" min="1" max="2048" value="${r.maxAttachmentMB || 25}"></div>
+      <div class="field">
+        <label for="ss-message">${t('sys.message_limit')}</label>
+        <input class="input" id="ss-message" type="number" min="1" max="51200" step="1" placeholder="${r.smtpDefaultMB}" value="${r.smtpOverride ? r.maxMessageMB : ''}">
+        <p class="field-hint" id="ss-message-hint"></p>
+        <p class="field-hint">${t('sys.large_hint')}</p>
+      </div>
+      <div class="field"><label for="ss-attach">${t('sys.attach_limit')}</label><input class="input" id="ss-attach" type="number" min="1" max="51200" required value="${r.maxAttachmentMB || 25}"></div>
+      <div class="field"><label for="ss-quota">${t('sys.default_quota')}</label><input class="input" id="ss-quota" type="number" min="1" required value="${r.defaultQuotaMB}"></div>
       <div class="kv-row">
         <div><div class="k">${t('sys.openreg')}</div><div class="d">${t('sys.openreg_d')}</div></div>
         <label class="switch"><input type="checkbox" id="ss-reg" ${r.registration ? 'checked' : ''}><span class="slider"></span></label>
@@ -528,14 +654,31 @@ async function sysView(el) {
       </div>
     </div></div>`;
 
-  el.querySelector('#ss-save').addEventListener('click', async () => {
-    await API.put('/admin/settings', {
-      siteName: el.querySelector('#ss-name').value,
-      registration: el.querySelector('#ss-reg').checked,
-      adminCode: el.querySelector('#ss-code').value,
-      maxAttachmentMB: parseInt(el.querySelector('#ss-attach').value) || 25,
+  const messageSize = el.querySelector('#ss-message');
+  const attachSize = el.querySelector('#ss-attach');
+  const quota = el.querySelector('#ss-quota');
+  function showLimit() {
+    el.querySelector('#ss-message-hint').textContent = t('sys.message_hint', {
+      size: r.maxMessageMB, fallback: r.smtpDefaultMB,
     });
-    toast(t('sys.saved'), 'ok');
+  }
+  showLimit();
+  el.querySelector('#ss-save').addEventListener('click', async () => {
+    if (!messageSize.reportValidity() || !attachSize.reportValidity() || !quota.reportValidity()) return;
+    const maxMessageMB = messageSize.value === '' ? null : Number(messageSize.value);
+    try {
+      await API.put('/admin/settings', {
+        siteName: el.querySelector('#ss-name').value,
+        registration: el.querySelector('#ss-reg').checked,
+        adminCode: el.querySelector('#ss-code').value,
+        maxAttachmentMB: Number(attachSize.value),
+        defaultQuotaMB: Number(quota.value),
+        maxMessageMB,
+      });
+      r.maxMessageMB = maxMessageMB ?? r.smtpDefaultMB;
+      showLimit();
+      toast(t('sys.saved'), 'ok');
+    } catch (e) { toast(e.message, 'err'); }
   });
   el.querySelector('#ss-test').addEventListener('click', async () => {
     const out = el.querySelector('#ss-test-out');

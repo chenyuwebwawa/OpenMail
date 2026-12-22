@@ -6,6 +6,7 @@ import { config } from '../config.js';
 import { createSession, revokeSession, revokeUserSessions, requireAuth, resolveUser, logAudit, parseCookies } from '../util/auth.js';
 import { verifyTotp, generateTotpSecret, otpauthUri, randomToken, sha256, validateEmail } from '../util/crypto.js';
 import { ensureSystemFolders } from '../mail/mailstore.js';
+import { defaultQuotaMB, MiB } from '../mail/limits.js';
 import { deliverSystemMail } from '../mail/delivery.js';
 
 const router = Router();
@@ -31,7 +32,9 @@ function userPayload(u) {
 const pending2fa = new Map(); // ticket -> {userId, expires}
 
 router.post('/register', (req, res) => {
-  if (!config.registrationEnabled && req.body.adminCode !== getSetting('admin_code')) {
+  const open = getSetting('registration', String(config.registrationEnabled)) === 'true';
+  const code = getSetting('admin_code');
+  if (!open && (!code || req.body?.adminCode !== code)) {
     return res.status(403).json({ error: '管理员已关闭开放注册' });
   }
   const { address, password, displayName } = req.body || {};
@@ -47,8 +50,8 @@ router.post('/register', (req, res) => {
   }
   const hash = bcrypt.hashSync(password, config.bcryptRounds);
   q.run(
-    'INSERT INTO users(address, display_name, password_hash, role, created_at) VALUES(?,?,?,?,?)',
-    addr, String(displayName || addr.split('@')[0]).slice(0, 60), hash, 'user', now()
+    'INSERT INTO users(address, display_name, password_hash, role, quota_bytes, created_at) VALUES(?,?,?,?,?,?)',
+    addr, String(displayName || addr.split('@')[0]).slice(0, 60), hash, 'user', defaultQuotaMB() * MiB, now()
   );
   const u = q.get('SELECT * FROM users WHERE address = ?', addr);
   ensureSystemFolders(u.id);

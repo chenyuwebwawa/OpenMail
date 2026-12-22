@@ -55,6 +55,9 @@ function loadOrCreateSecret() {
   }
 }
 
+const smtpSize = Number(process.env.OM_SMTP_MAX_SIZE);
+const spamScore = Number(process.env.OM_SPAM_SCORE || 5);
+let secret;
 export const config = {
   // ---- 基础 ----
   siteName: process.env.OM_SITE_NAME || 'OpenMail',
@@ -73,7 +76,7 @@ export const config = {
   smtpPort: int(process.env.OM_SMTP_PORT, 2525),        // 生产 25：服务器间投递
   submissionPort: int(process.env.OM_SUBMISSION_PORT, 2587), // 生产 587：用户发信(SASL)
   smtpsPort: int(process.env.OM_SMTPS_PORT, 2546),      // 生产 465：隐式 TLS 发信
-  smtpMaxSize: int(process.env.OM_SMTP_MAX_SIZE, 26214400), // 25MB
+  smtpMaxSize: Number.isSafeInteger(smtpSize) && smtpSize > 0 ? smtpSize : 26214400, // 25 MiB
   maxMailboxSize: int(process.env.OM_MAX_MAILBOX_MB, 1024), // 默认邮箱配额 1GB
 
   // ---- IMAP / POP3 ----
@@ -84,7 +87,8 @@ export const config = {
   jmapEnabled: bool(process.env.OM_JMAP, false),
 
   // ---- 安全 ----
-  secret: loadOrCreateSecret(),
+  // 只运行部署检查的宿主机无需创建或接触容器的密钥文件。
+  get secret() { return secret ??= loadOrCreateSecret(); },
   sessionTtlHours: int(process.env.OM_SESSION_TTL_HOURS, 24 * 7),
   registrationEnabled: bool(process.env.OM_REGISTRATION, true),
   bcryptRounds: int(process.env.OM_BCRYPT_ROUNDS, 10),
@@ -100,7 +104,7 @@ export const config = {
 
   // ---- 反垃圾 ----
   antispam: {
-    junkThreshold: parseFloat(process.env.OM_SPAM_SCORE || '5'),
+    junkThreshold: Number.isFinite(spamScore) && spamScore >= 0 ? spamScore : 5,
     rejectThreshold: parseFloat(process.env.OM_SPAM_REJECT || '12'),
     enabled: bool(process.env.OM_ANTISPAM, true),
   },

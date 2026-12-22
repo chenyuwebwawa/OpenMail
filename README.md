@@ -11,7 +11,7 @@
   <img src="docs/screenshots/admin-dns.png" width="49%" alt="DNS configuration helper" />
 </p>
 
-[简体中文文档](README.zh-CN.md)
+[简体中文文档](README.zh-CN.md) · [OpenMail 1.1.0 release notes (中文)](CHANGELOG.md)
 
 ---
 
@@ -39,7 +39,7 @@ It is ideal for personal mail, small teams, homelabs, and as a readable codebase
 | Organization | Folders (system + custom), stars, unread filters, **drag & drop messages between folders** |
 | Threading | Conversations grouped by `References` / `In-Reply-To` / normalized subject |
 | Hygiene | One-click archive of read inbox mail, empty trash / junk |
-| **AI assistant** | Bring your own **OpenAI-compatible API** (Base URL + model + key, AES-encrypted server-side): AI **draft writing** with tone control, **translate** emails to 12 languages, **analyze** mail (summary / key points / action items / reply hint) |
+| **AI assistant** | Use an OpenAI-compatible API to translate mail into 13 languages, analyze messages and draft replies inline. Compose with tone control and undo |
 | **Email templates** | Save recurring mail as templates, **import HTML templates** (.html file or paste) or **generate them with AI**; one-click insert in the composer |
 
 ### Contacts
@@ -62,7 +62,7 @@ Live stats & 14-day send/receive chart · user CRUD / ban / quota / password res
 
 ### Anti-spam & authentication
 - Inbound authentication via **SPF, DKIM and DMARC** verification (`mailauth`)
-- Rule-based **spam scoring** (auth failures, keywords, HELO checks…) → auto junk folder, optional SMTP-level rejection
+- High-scoring mail goes to Junk and stays collapsed. Each user can adjust sensitivity and allow or block addresses and domains. Marking or restoring junk updates personal sender rules. Global blocks take priority.
 - Outbound mail is **DKIM-signed** automatically using each domain's key
 - Per-user and global sender blacklists
 - Rate limiting per IP on all SMTP ports
@@ -107,7 +107,7 @@ git clone https://github.com/chenyuwebwawa/OpenMail.git /opt/openmail && cd /opt
 bash install.sh --domain example.com --standard-ports --dir /opt/openmail
 ```
 
-**Updating later** — one command on the server (backs up data, snapshots runtime files, pulls the latest code, installs deps, restarts):
+**Updates** are available from the admin panel. Git installations using systemd also support the command line.
 
 ```bash
 cd /opt/openmail && bash scripts/update.sh      # add --check to preview new commits
@@ -127,7 +127,7 @@ cp .env.example .env                # set domain / base URL / relay / TLS
 docker compose up -d --build
 ```
 
-`docker-compose.yml` reads every `OM_*` value from your `.env` (via `${VAR:-default}`) instead of hardcoding it; the database, the auto-generated `secret.key` and `admin-credentials.txt` persist in `./data`, attachments in `./files`. The admin password is printed on first launch (also written to `data/admin-credentials.txt`).
+`docker-compose.yml` loads deployment settings from `.env`. The database, generated `secret.key` and initial `admin-credentials.txt` persist in `./data`. Local attachments and large raw messages live in `./files`.
 
 **Option B — prebuilt image (published automatically to GHCR and Docker Hub):**
 
@@ -180,7 +180,7 @@ npm install
 npm start
 ```
 
-First launch prints the auto-created admin credentials and writes them to `data/admin-credentials.txt`. On Windows, run `start-windows.bat` for a double-click launcher.
+First launch writes the initial admin credentials to `data/admin-credentials.txt`. On Windows, run `start-windows.bat` for a double-click launcher.
 
 ### 4. Hosting panels
 
@@ -220,7 +220,19 @@ npm run langpacks                               # show status
 
 or in the admin web UI (Settings → Language → Install), or by copying `langpacks/<code>.json` → `public/locales/`. Missing keys fall back to English; see [langpacks/README.md](langpacks/README.md) to write your own pack.
 
+## Admin settings
+
+Back up the database, `files/` and secret before deploying this version. Run `npm ci --omit=dev` and restart the source installation, or rebuild with `docker compose up -d --build`. Database migrations run on startup.
+
+- **System settings** control the SMTP message limit and the per-file web upload limit independently. Each defaults to 25 MiB and accepts 1–51200 MiB (50 GiB). Changes apply immediately. Leave SMTP blank to use `OM_SMTP_MAX_SIZE` in bytes. The default quota for new mailboxes is 1024 MiB. Edit existing quotas in Users.
+- **Delivery failures** can stem from a sender or gateway limit. A 10 MiB attachment typically occupies about 13.7 MiB before message headers and body. OpenMail returns SMTP 552 for an oversized message and 452 for insufficient mailbox space. Allow for proxy limits and timeouts on web uploads. Reserve local space for temporary files and raw messages. For mail over 8 MiB, previews use up to 2 MiB of MIME body data and the original remains on disk.
+- **Attachment storage** supports local disk, Alibaba Cloud OSS, S3-compatible services, FTP and explicit FTPS. Enter the service endpoint, private bucket and access keys, or FTP host, port, credentials and directory relative to the login directory. Prefer HTTPS or FTPS. Test write, read and delete access before saving. Changes apply to new attachments. Keep previous locations and credentials available. Cleanup starts an hour after the last reference is permanently deleted. Back up remote content and `OM_SECRET` or `data/secret.key`. Existing profiles require the original key.
+- **Updates** are checked at startup and every six hours. An admin starts installation. Source deployments need a writable `main` checkout, a trusted `origin/main`, Git and npm. The updater requires a fast-forward and stops for uncommitted source edits or changes touching runtime data. It takes a SQLite snapshot under `data/backups/` before updating. Expect a brief restart. Set `OM_UPDATE_CHECK=false` to disable periodic source checks, and `OM_UPDATE_SUPERVISED=true` when using a custom supervisor that restarts the process on exit.
+- **Docker Compose** deployments require a persistent `node scripts/docker-update.mjs` process in the host project directory with read and write access to shared `./data`. Local builds track Git. Prebuilt deployments using `OPENMAIL_IMAGE` check the image digest with Compose and Buildx. Keep the Docker socket outside the app container.
+
 ## AI assistant (OpenAI-compatible)
+
+Clicking an AI action sends the relevant text or instructions to the configured provider. Drafting preserves signatures and quoted mail. Review the result and send manually. The browser remembers the translation language per account.
 
 The AI features (write email, translate, analyze, generate HTML templates) run **server-side** and call **any OpenAI-compatible `POST {base}/chat/completions` endpoint**. Configure them per user in **Settings → AI assistant**: choose a provider preset (OpenAI / DeepSeek / Moonshot / Zhipu GLM / Ollama / custom), fill in Base URL, model and API key, then press **Test connection**. The key is encrypted with AES-256-GCM in the SQLite database and is never returned in clear text.
 
@@ -336,6 +348,7 @@ Network: a static public IPv4, outbound port 25 (or a relay), reverse DNS (PTR) 
 ```bash
 npm test            # 119-check offline e2e suite against a running server (mock AI upstream included)
 npm run test:secret # verify the auto-generated OM_SECRET survives restarts
+npm run test:mail   # isolated delivery, storage and Git update tests
 npm run dev         # node --watch auto-restart
 ```
 

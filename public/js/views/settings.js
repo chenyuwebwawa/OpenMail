@@ -16,7 +16,7 @@ export async function render(main) {
           <button data-s="ai">${t('ai.title')}</button>
           <button data-s="templates">${t('tpl.title')}</button>
           <button data-s="filters">${t('settings.filters')}</button>
-          <button data-s="blacklist">${t('settings.blacklist')}</button>
+          <button data-s="blacklist">${t('spam.title')}</button>
           <button data-s="language">${t('settings.language')}</button>
         </div>
         <div id="s-body" style="flex:1;min-width:0"></div>
@@ -195,11 +195,17 @@ async function templatesView(el) {
       <h3>${t('tpl.title')}（${r.templates.length}）</h3>
       <div style="display:flex;gap:8px">
         <button class="btn btn-sm" id="t-import">${icon('download')} ${t('tpl.import')}</button>
-        <button class="btn btn-sm" id="t-ai">${icon('key')} ${t('tpl.ai_gen')}</button>
         <button class="btn btn-primary btn-sm" id="t-new">${icon('plus')} ${t('tpl.new')}</button>
       </div>
     </div><div class="card-body">
       <p style="font-size:12.5px;color:var(--text-2);margin:-4px 0 14px">${t('tpl.sub')}</p>
+      <div class="ai-tools">
+        <div class="ai-actions">
+          <input class="input ai-instruction" id="ta-desc" placeholder="${esc(t('tpl.ai_ph'))}" aria-label="${t('tpl.ai_gen')}" maxlength="2000">
+          <button class="btn btn-sm ai-action" id="t-ai">${t('tpl.ai_gen')}</button>
+        </div>
+        <div id="ta-status" role="status" class="field-hint"></div>
+      </div>
       ${r.templates.length ? `<div class="table-wrap"><table class="table">
         <thead><tr><th>${t('tpl.name')}</th><th>${t('compose.subject')}</th><th>${t('tpl.source')}</th><th>${t('tpl.html')}</th><th>${t('dom.created_at')}</th><th></th></tr></thead>
         <tbody>${r.templates.map(x => `
@@ -219,7 +225,7 @@ async function templatesView(el) {
 
   el.querySelector('#t-new').addEventListener('click', () => templateEditor(null));
   el.querySelector('#t-import').addEventListener('click', () => templateImport());
-  el.querySelector('#t-ai').addEventListener('click', () => templateAI());
+  el.querySelector('#t-ai').addEventListener('click', () => templateAI(el));
   el.querySelectorAll('[data-tedit]').forEach(b => b.addEventListener('click', async () => {
     const x = (await API.get('/templates/' + b.dataset.tedit)).template;
     templateEditor(x);
@@ -293,30 +299,22 @@ function templateImport() {
   });
 }
 
-function templateAI() {
-  const m = modal({
-    title: t('tpl.ai_gen'),
-    body: `
-      <div class="field"><label>${t('ai.write_ph').split('，')[0]}</label><textarea class="input" id="ta-desc" style="min-height:90px" placeholder="${t('tpl.ai_ph')}"></textarea></div>
-      <div id="ta-status" style="font-size:12.5px;color:var(--text-3)"></div>`,
-    footer: `<button class="btn" data-close>${t('contacts.cancel')}</button><button class="btn btn-primary" id="ta-go">${t('ai.generate')}</button>`,
-  });
-  m.el.querySelector('#ta-go').addEventListener('click', async () => {
-    const btn = m.el.querySelector('#ta-go');
-    const status = m.el.querySelector('#ta-status');
-    btn.disabled = true;
-    status.innerHTML = `<span class="spinner" style="margin:8px auto;display:block"></span>${t('ai.generating')}`;
-    try {
-      const r = await API.post('/ai/template', { description: m.el.querySelector('#ta-desc').value });
-      await API.post('/templates', { name: r.name || (t('tpl.ai_gen') + ' ' + new Date().toLocaleString()), subject: r.name || '', html: r.html, source: 'ai' });
-      m.close();
-      toast(t('tpl.saved'), 'ok');
-      renderSection();
-    } catch (e) {
-      status.textContent = '✗ ' + e.message;
-      btn.disabled = false;
-    }
-  });
+async function templateAI(el) {
+  const btn = el.querySelector('#t-ai');
+  const status = el.querySelector('#ta-status');
+  const description = el.querySelector('#ta-desc').value.trim();
+  if (!description) return el.querySelector('#ta-desc').focus();
+  btn.disabled = true;
+  status.textContent = t('ai.generating');
+  try {
+    const r = await API.post('/ai/template', { description });
+    await API.post('/templates', { name: r.name || (t('tpl.ai_gen') + ' ' + new Date().toLocaleString()), subject: r.name || '', html: r.html, source: 'ai' });
+    toast(t('tpl.saved'), 'ok');
+    if (btn.isConnected) renderSection();
+  } catch (e) {
+    status.textContent = e.message;
+    btn.disabled = false;
+  }
 }
 
 // ---------- 个人资料 ----------
@@ -529,37 +527,54 @@ function newFilter(folders) {
 
 // ---------- 黑名单 ----------
 async function blacklistView(el) {
-  const r = await API.get('/blacklist');
-  el.innerHTML = `
-    <div class="card"><div class="card-head"><h3>${t('blacklist.card')}</h3></div><div class="card-body">
-      <div style="display:flex;gap:9px;margin-bottom:14px">
-        <input class="input" id="bl-input" placeholder="${t('blacklist.ph')}">
-        <button class="btn btn-primary" id="bl-add">${t('blacklist.add')}</button>
-      </div>
-      <div class="table-wrap"><table class="table">
-        <thead><tr><th>${t('blacklist.pattern')}</th><th>${t('blacklist.added_at')}</th><th></th></tr></thead>
-        <tbody>
-          ${r.entries.length ? r.entries.map(e => `
-            <tr><td><code>${esc(e.pattern)}</code></td><td>${fmtFull(e.created_at)}</td>
-            <td><button class="btn btn-sm btn-ghost" data-del="${e.id}">${icon('trash')}</button></td></tr>`).join('')
-          : `<tr><td colspan="3" style="color:var(--text-3)">${t('blacklist.empty')}</td></tr>`}
-        </tbody>
-      </table></div>
-      <p style="font-size:12px;color:var(--text-3);margin-top:12px">${t('blacklist.hint')}</p>
+  const r = await API.get('/antispam');
+  const list = (path, title, entries) => `
+    <div class="card" style="margin-top:16px"><div class="card-head"><h3>${t(title)} · ${entries.length}</h3></div><div class="card-body">
+      <form class="ai-actions" data-path="${path}">
+        <input class="input ai-instruction" required maxlength="254" placeholder="${esc(t('blacklist.ph'))}" aria-label="${t(title)}">
+        <button class="btn btn-primary">${t('blacklist.add')}</button>
+      </form>
+      ${entries.map(e => `<div class="kv-row">
+        <code>${esc(e.pattern)}</code>
+        <button class="btn btn-sm btn-ghost" data-remove="${path}/${e.id}" aria-label="${t('mail.delete')}">${icon('trash')} ${t('mail.delete')}</button>
+      </div>`).join('')}
     </div></div>`;
-  el.querySelector('#bl-add').addEventListener('click', async () => {
-    const v = el.querySelector('#bl-input').value.trim();
-    if (!v) return;
+  el.innerHTML = `
+    <div class="card"><div class="card-head"><h3>${icon('shield')} ${t('spam.title')}</h3></div>
+      <div class="card-body">
+        <div class="field">
+          <label for="spam-level">${t('spam.level')}</label>
+          <select class="input" id="spam-level" ${r.enabled ? '' : 'disabled'}>
+            ${Object.entries(r.thresholds).map(([level, score]) => `<option value="${level}" ${level === r.level ? 'selected' : ''}>${t('spam.' + level)} · ≥ ${score}</option>`).join('')}
+          </select>
+        </div>
+        <p class="field-hint">${t(r.enabled ? 'spam.hint' : 'spam.disabled')}</p>
+        <p class="field-hint">${t('spam.rules')}</p>
+      </div>
+    </div>
+    ${list('/blacklist', 'blacklist.card', r.blocked)}
+    ${list('/trusted-senders', 'spam.trusted', r.trusted)}`;
+  el.querySelector('#spam-level').onchange = async e => {
+    const select = e.target;
+    select.disabled = true;
     try {
-      await API.post('/blacklist', { pattern: v });
-      el.querySelector('#bl-input').value = '';
+      await API.put('/antispam', { level: select.value });
+      r.level = select.value;
+      toast(t('sys.saved'), 'ok');
+    } catch (err) { select.value = r.level; toast(err.message, 'err'); }
+    finally { select.disabled = false; }
+  };
+  el.querySelectorAll('[data-path]').forEach(form => form.onsubmit = async e => {
+    e.preventDefault();
+    try {
+      await API.post(form.dataset.path, { pattern: form.querySelector('input').value });
       renderSection();
-    } catch (e) { toast(e.message, 'err'); }
+    } catch (err) { toast(err.message, 'err'); }
   });
-  el.querySelectorAll('[data-del]').forEach(b => b.addEventListener('click', async () => {
-    await API.del('/blacklist/' + b.dataset.del);
-    renderSection();
-  }));
+  el.querySelectorAll('[data-remove]').forEach(btn => btn.onclick = async () => {
+    try { await API.del(btn.dataset.remove); renderSection(); }
+    catch (err) { toast(err.message, 'err'); }
+  });
 }
 
 // ---------- 语言 ----------

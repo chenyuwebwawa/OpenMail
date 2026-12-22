@@ -1,6 +1,9 @@
 // 调度器：定时发送 + 站外投递队列重试
 import nodemailer from 'nodemailer';
 import dns from 'node:dns';
+import fs from 'node:fs';
+import { sweepSpool } from './spool.js';
+import { cleanAttachments } from './storage.js';
 import { q, now, audit } from '../db.js';
 import { config } from '../config.js';
 import { scheduledDue } from './mailstore.js';
@@ -10,12 +13,19 @@ const MAX_ATTEMPTS = 5;
 const RETRY_BASE_MS = 60 * 1000; // 首次重试 1 分钟后，指数退避
 
 // ---------- 定时发送 ----------
+let sendingScheduled = false;
 async function processScheduledSends() {
+  if (sendingScheduled) return;
+  sendingScheduled = true;
+  try { await sendDueDrafts(); } finally { sendingScheduled = false; }
+}
+
+async function sendDueDrafts() {
   const due = scheduledDue();
   for (const draft of due) {
     try {
       const atts = q.all('SELECT * FROM attachments WHERE message_id = ?', draft.id)
-        .map(a => ({ filename: a.filename, path: a.path, contentType: a.content_type, cid: a.content_id }));
+        .map(a => ({ filename: a.filename, path: a.path, size: a.size, contentType: a.content_type, cid: a.content_id }));
       const user = q.get('SELECT * FROM users WHERE id = ?', draft.user_id);
       if (!user) continue;
       await sendMessage(user, {
@@ -62,7 +72,7 @@ async function deliverToRecipient(item) {
       });
       await transport.sendMail({
         envelope: { from: item.sender, to: [item.recipient] },
-        raw: Buffer.from(item.raw_eml, 'utf8'),
+        raw: item.raw_path ? fs.createReadStream(item.raw_path) : Buffer.from(item.raw_eml, 'utf8'),
       });
       return { ok: true, via: host };
     } catch (err) {
@@ -73,7 +83,14 @@ async function deliverToRecipient(item) {
   throw lastErr || new Error('无可用投递路由');
 }
 
+let running = false;
 async function processOutboundQueue() {
+  if (running) return;
+  running = true;
+  try { await deliverQueue(); } finally { running = false; }
+}
+
+async function deliverQueue() {
   const due = q.all(
     "SELECT * FROM outbound_queue WHERE status = 'queued' AND attempts < ? AND next_attempt_at <= ? LIMIT 20",
     MAX_ATTEMPTS, now()
@@ -109,6 +126,8 @@ let started = false;
 export function startScheduler() {
   if (started) return;
   started = true;
+  setInterval(() => cleanAttachments().catch(e => console.warn('[storage]', e.message)), 5 * 60_000).unref();
+  setInterval(() => sweepSpool().catch(e => console.warn('[spool]', e.message)), 30 * 60 * 1000).unref();
   setInterval(() => { processScheduledSends().catch(e => console.error('[scheduler]', e.message)); }, 10 * 1000);
   setInterval(() => { processOutboundQueue().catch(e => console.error('[scheduler]', e.message)); }, 45 * 1000);
   // 启动即跑一次

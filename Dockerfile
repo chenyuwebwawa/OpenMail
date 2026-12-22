@@ -21,7 +21,7 @@ COPY server ./server
 COPY public ./public
 COPY langpacks ./langpacks
 
-ENV NODE_ENV=production
+ENV NODE_ENV=production OM_DOCKER=1
 
 EXPOSE 3000 25 587 465 143 993 110 995
 

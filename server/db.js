@@ -16,6 +16,11 @@ CREATE TABLE IF NOT EXISTS settings (
   value TEXT
 );
 
+CREATE TABLE IF NOT EXISTS storage_profiles (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  encrypted TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS domains (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   name TEXT UNIQUE NOT NULL,
@@ -129,6 +134,12 @@ CREATE INDEX IF NOT EXISTS idx_msg_user_folder ON messages(user_id, folder_id, d
 CREATE INDEX IF NOT EXISTS idx_msg_thread ON messages(thread_id);
 CREATE INDEX IF NOT EXISTS idx_msg_mid ON messages(message_id);
 CREATE INDEX IF NOT EXISTS idx_msg_uid ON messages(folder_id, uid);
+CREATE TRIGGER IF NOT EXISTS assign_draft_uid AFTER INSERT ON messages
+WHEN NEW.is_draft = 1 AND COALESCE(NEW.uid, 0) = 0
+BEGIN
+  UPDATE messages SET uid = (SELECT uid_next FROM folders WHERE id = NEW.folder_id) WHERE id = NEW.id;
+  UPDATE folders SET uid_next = uid_next + 1 WHERE id = NEW.folder_id;
+END;
 
 CREATE TABLE IF NOT EXISTS attachments (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -142,6 +153,17 @@ CREATE TABLE IF NOT EXISTS attachments (
   is_inline INTEGER DEFAULT 0,
   created_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_attachment_path ON attachments(path);
+CREATE INDEX IF NOT EXISTS idx_attachment_message ON attachments(message_id);
+CREATE TABLE IF NOT EXISTS attachment_cleanup (
+  path TEXT PRIMARY KEY,
+  due INTEGER NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS queue_unused_attachment AFTER DELETE ON attachments
+WHEN NOT EXISTS (SELECT 1 FROM attachments WHERE path = OLD.path)
+BEGIN
+  INSERT OR REPLACE INTO attachment_cleanup(path, due) VALUES(OLD.path, (unixepoch() + 3600) * 1000);
+END;
 
 CREATE TABLE IF NOT EXISTS contacts (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -196,6 +218,15 @@ CREATE TABLE IF NOT EXISTS blacklist (
   pattern TEXT NOT NULL,      -- 发件人地址/域名
   created_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_blacklist_user_pattern ON blacklist(user_id, pattern);
+
+CREATE TABLE IF NOT EXISTS trusted_senders (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  pattern TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  UNIQUE(user_id, pattern)
+);
 
 CREATE TABLE IF NOT EXISTS templates (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -246,6 +277,16 @@ db.exec(SCHEMA);
 // ---- 轻量迁移：为旧库补齐后加的列（CREATE TABLE IF NOT EXISTS 不会改动已存在的表）----
 function migrate() {
   const cols = (t) => db.prepare(`PRAGMA table_info(${t})`).all().map(c => c.name);
+  for (const table of ['messages', 'outbound_queue']) {
+    if (!cols(table).includes('raw_path')) db.exec('ALTER TABLE ' + table + ' ADD COLUMN raw_path TEXT');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_' + table + '_raw_path ON ' + table + '(raw_path) WHERE raw_path IS NOT NULL');
+  }
+  if (!cols('users').includes('spam_level')) {
+    db.exec("ALTER TABLE users ADD COLUMN spam_level TEXT NOT NULL DEFAULT 'normal'");
+  }
+  if (!cols('messages').includes('spam_reason')) {
+    db.exec("ALTER TABLE messages ADD COLUMN spam_reason TEXT NOT NULL DEFAULT ''");
+  }
   if (!cols('outbound_queue').includes('created_at')) {
     db.exec('ALTER TABLE outbound_queue ADD COLUMN created_at INTEGER');
     console.log('[migrate] outbound_queue 已补齐 created_at 列');

@@ -1,6 +1,8 @@
 // 用户设置路由：个人资料 / 过滤规则 / 黑名单
 import { Router } from 'express';
-import { q, now } from '../db.js';
+import { q } from '../db.js';
+import { normalizePattern, setSenderRule, spamThreshold } from '../mail/antispam.js';
+import { config } from '../config.js';
 import { requireAuth, logAudit } from '../util/auth.js';
 
 const router = Router();
@@ -56,21 +58,39 @@ router.delete('/filters/:id', requireAuth(), (req, res) => {
   res.json({ ok: true });
 });
 
-// ---------- 发件人黑名单 ----------
-router.get('/blacklist', requireAuth(), (req, res) => {
-  res.json({ entries: q.all('SELECT * FROM blacklist WHERE user_id = ? ORDER BY id DESC', req.user.id) });
+// ---------- 个人反垃圾设置 ----------
+router.get('/antispam', requireAuth(), (req, res) => {
+  const level = q.get('SELECT spam_level FROM users WHERE id = ?', req.user.id).spam_level;
+  res.json({
+    level, enabled: config.antispam.enabled,
+    thresholds: Object.fromEntries(['strict', 'normal', 'relaxed'].map(k => [k, spamThreshold(k)])),
+    blocked: q.all('SELECT * FROM blacklist WHERE user_id = ? ORDER BY id DESC', req.user.id),
+    trusted: q.all('SELECT * FROM trusted_senders WHERE user_id = ? ORDER BY id DESC', req.user.id),
+  });
 });
 
-router.post('/blacklist', requireAuth(), (req, res) => {
-  const pattern = String(req.body?.pattern || '').toLowerCase().trim();
-  if (!pattern || /\s/.test(pattern)) return res.status(400).json({ error: '请输入有效的地址或域名' });
-  q.run('INSERT INTO blacklist(user_id, pattern, created_at) VALUES(?,?,?)', req.user.id, pattern, now());
-  res.json({ id: q.get('SELECT last_insert_rowid() AS id').id });
-});
-
-router.delete('/blacklist/:id', requireAuth(), (req, res) => {
-  q.run('DELETE FROM blacklist WHERE id = ? AND user_id = ?', req.params.id, req.user.id);
+router.put('/antispam', requireAuth(), (req, res) => {
+  const level = req.body?.level;
+  if (!['strict', 'normal', 'relaxed'].includes(level)) return res.status(400).json({ error: '无效的过滤强度' });
+  q.run('UPDATE users SET spam_level = ? WHERE id = ?', level, req.user.id);
   res.json({ ok: true });
 });
+
+for (const [path, table] of [['/blacklist', 'blacklist'], ['/trusted-senders', 'trusted_senders']]) {
+  router.get(path, requireAuth(), (req, res) => {
+    res.json({ entries: q.all('SELECT * FROM ' + table + ' WHERE user_id = ? ORDER BY id DESC', req.user.id) });
+  });
+
+  router.post(path, requireAuth(), (req, res) => {
+    const pattern = normalizePattern(req.body?.pattern);
+    if (!pattern) return res.status(400).json({ error: '请输入有效的地址或域名' });
+    res.json({ id: setSenderRule(req.user.id, pattern, table === 'trusted_senders') });
+  });
+
+  router.delete(path + '/:id', requireAuth(), (req, res) => {
+    q.run('DELETE FROM ' + table + ' WHERE id = ? AND user_id = ?', req.params.id, req.user.id);
+    res.json({ ok: true });
+  });
+}
 
 export default router;

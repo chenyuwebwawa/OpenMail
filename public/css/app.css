@@ -258,6 +258,40 @@ textarea.input { resize: vertical; min-height: 70px; }
 .atch-item .meta .n { font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .atch-item .meta .s { font-size: 11px; color: var(--text-3); }
 .junk-warn svg { width: 17px; height: 17px; flex-shrink: 0; }
+.junk-toggle { width: 100%; display: flex; gap: 8px; align-items: center; padding: 14px 16px; background: var(--bg); color: var(--text-2); border: none; cursor: pointer; }
+.junk-toggle svg { width: 16px; height: 16px; }
+.auth-line, .field-hint { font-size: 12px; line-height: 1.65; color: var(--text-2); overflow-wrap: anywhere; margin-top: 6px; }
+.auth-line { margin: -9px 0 14px; }
+.read-head, .kv-row code { overflow-wrap: anywhere; }
+.read-content { overflow-x: auto; }
+.ai-tools { margin: 12px 0; }
+.ai-tools [hidden], #mail-details[hidden] { display: none; }
+.ai-actions, .ai-translate { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.ai-action { color: var(--primary); font-weight: 600; background: var(--bg-panel); }
+.ai-action:hover { background: var(--primary-soft); }
+.ai-picker { font: inherit; font-size: 12px; color: var(--text-2); background: var(--bg-panel); border: 1px solid var(--border); border-radius: 6px; padding: 5px 7px; height: 30px; max-width: 115px; }
+.ai-translate { gap: 0; flex-wrap: nowrap; }
+.ai-translate .btn { border-start-end-radius: 0; border-end-end-radius: 0; height: 30px; }
+.ai-translate select { border-inline-start: 0; border-start-start-radius: 0; border-end-start-radius: 0; }
+.ai-actions .ai-instruction { min-width: 140px; flex: 1 1 230px; padding: 7px 10px; font-size: 13px; }
+.ai-output { margin-top: 10px; padding: 12px 16px; border-radius: 9px; background: var(--primary-soft); line-height: 1.75; overflow-wrap: anywhere; max-height: 50vh; overflow: auto; }
+.ai-output ul, .ai-output ol { padding-inline-start: 20px; }
+.ai-output p, .ai-output [data-edit-reply] { margin-top: 6px; }
+.ai-output.ai-error { color: var(--danger); background: var(--danger-soft); }
+.ai-close { float: inline-end; }
+.ai-text { white-space: pre-wrap; }
+.compose-modal .ai-tools { margin: 10px 0; }
+.compose-modal .modal-body { flex: 1; display: flex; flex-direction: column; }
+.compose-modal .modal-body > :not(.editor-area) { flex-shrink: 0; }
+.compose-modal .editor-area { overflow-wrap: anywhere; }
+.compose-modal .editor-area img { max-width: 100%; }
+@media (max-width: 768px) {
+  .compose-modal .modal-body { padding: 10px; }
+  .compose-modal .ai-actions { gap: 6px; }
+  .compose-modal .ai-actions .ai-instruction { flex-basis: 100%; }
+  .compose-modal .ai-picker { max-width: 80px; padding: 4px; }
+  .compose-modal .ai-action { padding: 5px 7px; }
+}
 .junk-warn { background: var(--danger-soft); color: var(--danger); padding: 9px 14px; border-radius: 9px; font-size: 12.5px; margin-bottom: 14px; display: flex; gap: 8px; align-items: center; }
 
 @media (max-width: 1080px) { .folder-pane { width: 64px; } .folder-pane .fname, .folder-pane .ucount, .folder-head span { display: none; } .list-pane { width: 300px; } }
@@ -271,6 +305,7 @@ textarea.input { resize: vertical; min-height: 70px; }
 .card { background: var(--bg-panel); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); }
 .card .card-head { padding: 14px 20px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .card .card-head h3 { font-size: 14.5px; }
+.card .card-head h3 svg { width: 18px; height: 18px; vertical-align: middle; margin-inline-end: 4px; }
 .card .card-body { padding: 18px 20px; }
 .settings-grid { display: flex; gap: 20px; align-items: flex-start; }
 .settings-nav { width: 190px; flex-shrink: 0; display: flex; flex-direction: column; gap: 3px; }
@@ -436,6 +471,12 @@ textarea.input { resize: vertical; min-height: 70px; }
   .editor-area { min-height: 160px; }
   .compose-foot { padding: 10px 12px; gap: 6px; }
   .compose-foot .btn { padding: 8px 12px; font-size: 13px; }
+  .compose-modal .editor-toolbar { flex-wrap: nowrap; overflow-x: auto; padding: 6px 0; }
+  .compose-modal .editor-toolbar > * { flex-shrink: 0; white-space: nowrap; }
+  .compose-modal .drop-hint { display: none; }
+  .compose-modal .compose-foot { position: sticky; bottom: -10px; background: var(--bg-panel); padding: 8px 0; }
+  .compose-modal .compose-head { padding: 0 4px 6px; }
+  .compose-modal .editor-area { padding: 12px; }
   .stat-grid { grid-template-columns: 1fr 1fr; gap: 10px; }
   .stat-card { padding: 13px 14px; }
   .stat-card .value { font-size: 20px; }

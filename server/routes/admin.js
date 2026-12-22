@@ -9,6 +9,9 @@ import { db, q, now, audit, getSetting, setSetting } from '../db.js';
 import { config, ensureDirs } from '../config.js';
 import { requireAuth, revokeUserSessions } from '../util/auth.js';
 import { generateDkimKeys, randomToken } from '../util/crypto.js';
+import { currentStorage, storageConfig, saveStorage, testStorage } from '../mail/storage.js';
+import { checkUpdates, requestUpdate } from '../update.js';
+import { smtpMaxBytes, MiB, defaultQuotaMB, validQuota } from '../mail/limits.js';
 import { sendMessage } from '../mail/outbound.js';
 import { ensureSystemFolders } from '../mail/mailstore.js';
 
@@ -135,7 +138,7 @@ router.get('/admin/users', (req, res) => {
        (SELECT COUNT(*) FROM messages m WHERE m.user_id = u.id) AS message_count
      FROM users u ORDER BY u.id`
   );
-  res.json({ users });
+  res.json({ users, defaultQuotaMB: defaultQuotaMB() });
 });
 
 router.post('/admin/users', (req, res) => {
@@ -147,7 +150,9 @@ router.post('/admin/users', (req, res) => {
   if (q.get('SELECT id FROM users WHERE address = ?', address)) return res.status(409).json({ error: '邮箱已存在' });
   const password = b.password || randomToken(9);
   const role = ['admin', 'user', 'temp'].includes(b.role) ? b.role : 'user';
-  const quota = Math.max(1, parseInt(b.quotaMB) || config.maxMailboxSize) * 1024 * 1024;
+  const quotaMB = Number(b.quotaMB ?? defaultQuotaMB());
+  if (!validQuota(quotaMB)) return res.status(400).json({ error: '请填写有效的邮箱配额（MiB）' });
+  const quota = quotaMB * MiB;
   q.run(
     'INSERT INTO users(address, display_name, password_hash, role, quota_bytes, created_at) VALUES(?,?,?,?,?,?)',
     address, b.displayName || address.split('@')[0], bcrypt.hashSync(password, config.bcryptRounds), role, quota, now()
@@ -162,6 +167,7 @@ router.patch('/admin/users/:id', (req, res) => {
   const u = q.get('SELECT * FROM users WHERE id = ?', req.params.id);
   if (!u) return res.status(404).json({ error: '用户不存在' });
   const b = req.body || {};
+  if (b.quotaMB !== undefined && !validQuota(Number(b.quotaMB))) return res.status(400).json({ error: '请填写有效的邮箱配额（MiB）' });
   if (b.role && ['admin', 'user', 'temp'].includes(b.role)) {
     q.run('UPDATE users SET role = ? WHERE id = ?', b.role, u.id);
   }
@@ -170,7 +176,7 @@ router.patch('/admin/users/:id', (req, res) => {
     if (b.status === 'banned') revokeUserSessions(u.id);
   }
   if (b.quotaMB) {
-    q.run('UPDATE users SET quota_bytes = ? WHERE id = ?', Math.max(1, parseInt(b.quotaMB)) * 1024 * 1024, u.id);
+    q.run('UPDATE users SET quota_bytes = ? WHERE id = ?', Number(b.quotaMB) * MiB, u.id);
   }
   if (b.password) {
     if (String(b.password).length < 6) return res.status(400).json({ error: '密码至少 6 位' });
@@ -348,11 +354,57 @@ router.get('/admin/logs/download', (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+router.get('/admin/update', async (req, res) => {
+  res.json(await checkUpdates(req.query.refresh === '1'));
+});
+
+router.post('/admin/update', async (req, res) => {
+  if (!req.get('authorization')?.startsWith('Bearer ')) return res.status(403).json({ error: '请使用管理员会话令牌' });
+  try {
+    await requestUpdate(req.body?.revision, current => {
+      const dir = path.join(config.dataDir, 'backups');
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const file = path.join(dir, 'before-' + String(current).slice(0, 12) + '-' + Date.now() + '.db');
+      db.prepare('VACUUM INTO ?').run(file);
+    });
+    audit(req.user.id, req.user.address, 'admin.update', req.body.revision);
+    res.status(202).json({ ok: true });
+  } catch (e) { res.status(409).json({ error: e.code ? '无法提交更新请求' : e.message }); }
+});
+
+// ---------- 附件存储 ----------
+router.get('/admin/storage', (req, res) => res.json(currentStorage()));
+
+router.post('/admin/storage/test', async (req, res) => {
+  let p;
+  try { p = storageConfig(req.body); }
+  catch (e) { return res.status(400).json({ error: e.message }); }
+  try {
+    await testStorage(p);
+    res.json({ ok: true });
+  } catch {
+    res.status(502).json({ error: '存储测试失败，请检查地址、凭据、证书及目录的读写和删除权限' });
+  }
+});
+
+router.put('/admin/storage', (req, res) => {
+  try {
+    const p = storageConfig(req.body);
+    saveStorage(p);
+    audit(req.user.id, req.user.address, 'admin.storage', p.type);
+    res.json(currentStorage());
+  } catch (e) { res.status(400).json({ error: e.message }); }
+});
+
 // ---------- 系统设置 ----------
 router.get('/admin/settings', (req, res) => {
   res.json({
     siteName: getSetting('site_name', config.siteName),
     registration: getSetting('registration', String(config.registrationEnabled)) === 'true',
+    maxMessageMB: smtpMaxBytes() / MiB,
+    defaultQuotaMB: defaultQuotaMB(),
+    smtpDefaultMB: config.smtpMaxSize / MiB,
+    smtpOverride: !!getSetting('smtp_max_mb'),
     maxAttachmentMB: Math.max(1, parseInt(getSetting('max_attachment_mb', '25')) || 25),
     relay: { configured: !!config.relay.host, host: config.relay.host, port: config.relay.port },
     smtp: {
@@ -365,11 +417,27 @@ router.get('/admin/settings', (req, res) => {
 
 router.put('/admin/settings', (req, res) => {
   const b = req.body || {};
+  if (b.defaultQuotaMB !== undefined && !validQuota(b.defaultQuotaMB)) {
+    return res.status(400).json({ error: '请填写有效的新用户邮箱配额（MiB）' });
+  }
+  if (b.maxAttachmentMB !== undefined && (!Number.isInteger(b.maxAttachmentMB) || b.maxAttachmentMB < 1 || b.maxAttachmentMB > 51200)) {
+    return res.status(400).json({ error: '附件上限须为 1–51200 MiB 的整数' });
+  }
+  if (b.maxMessageMB !== undefined) {
+    const mb = b.maxMessageMB;
+    if (mb !== null && (!Number.isInteger(mb) || mb < 1 || mb > 51200)) {
+      return res.status(400).json({ error: 'SMTP 邮件上限须为 1–51200 MiB 的整数（最多 50 GiB）' });
+    }
+    if (mb === null) q.run("DELETE FROM settings WHERE key = 'smtp_max_mb'");
+    else setSetting('smtp_max_mb', mb);
+    audit(req.user.id, req.user.address, 'admin.smtp_size', 'SIZE=' + smtpMaxBytes());
+  }
+  if (b.defaultQuotaMB !== undefined) setSetting('default_quota_mb', b.defaultQuotaMB);
   if (b.siteName !== undefined) setSetting('site_name', b.siteName);
   if (b.registration !== undefined) setSetting('registration', String(!!b.registration));
   if (b.adminCode !== undefined) setSetting('admin_code', b.adminCode);
   if (b.maxAttachmentMB !== undefined) {
-    const mb = Math.min(2048, Math.max(1, parseInt(b.maxAttachmentMB) || 25));
+    const mb = Math.min(51200, Math.max(1, parseInt(b.maxAttachmentMB) || 25));
     setSetting('max_attachment_mb', String(mb));
   }
   audit(null, 'admin', 'admin.settings', '更新系统设置');
@@ -417,7 +485,7 @@ router.get('/admin/mail-stats', (req, res) => {
     `SELECT date(delivered_at/1000, 'unixepoch') AS day,
        SUM(CASE WHEN auth_results = 'outgoing' THEN 1 ELSE 0 END) AS sent,
        SUM(CASE WHEN auth_results != 'outgoing' THEN 1 ELSE 0 END) AS received,
-       SUM(CASE WHEN spam_score >= ${config.antispam.junkThreshold} THEN 1 ELSE 0 END) AS spam
+       SUM(CASE WHEN folder_id IN (SELECT id FROM folders WHERE type='junk') THEN 1 ELSE 0 END) AS spam
      FROM messages GROUP BY day ORDER BY day DESC LIMIT 30`
   );
   res.json({ byDay });

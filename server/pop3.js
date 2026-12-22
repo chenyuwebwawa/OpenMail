@@ -1,5 +1,7 @@
 // 极简 POP3 服务端（RFC 1939）：USER/PASS、STAT、LIST、RETR、DELE、UIDL、TOP、QUIT
 import net from 'node:net';
+import fs from 'node:fs';
+import { once } from 'node:events';
 import tls from 'node:tls';
 import bcrypt from 'bcryptjs';
 import { q, now, audit } from './db.js';
@@ -35,6 +37,38 @@ function handleConnection(socket) {
     if (!inbox) return [];
     return q.all('SELECT id, uid, size FROM messages WHERE user_id = ? AND folder_id = ? ORDER BY uid', user.id, inbox.id)
       .map(m => ({ ...m, deleted: false }));
+  }
+
+  async function sendFile(file, lines = null) {
+    const { size } = await fs.promises.stat(file);
+    write(lines === null ? `+OK ${size} octets\r\n` : '+OK\r\n');
+    let lineStart = true, headers = true, last = '';
+    for await (const bytes of fs.createReadStream(file)) {
+      if (socket.destroyed) return;
+      let text = bytes.toString('latin1');
+      let done = false;
+      if (lines !== null) {
+        const joined = last + text;
+        const boundary = headers ? joined.indexOf('\r\n\r\n') : -1;
+        let i = last.length;
+        if (boundary !== -1) { headers = false; i = boundary + 4; }
+        if (!headers) {
+          while (lines > 0 && i < joined.length) {
+            const end = joined.indexOf('\n', i);
+            if (end === -1) break;
+            i = end + 1;
+            lines--;
+          }
+          if (!lines) { text = joined.slice(last.length, i); done = true; }
+        }
+        last = joined.slice(-3);
+      }
+      const escaped = (lineStart && text.startsWith('.') ? '.' : '') + text.replace(/\n\./g, '\n..');
+      if (!socket.write(escaped, 'latin1')) await once(socket, 'drain');
+      lineStart = text.endsWith('\n');
+      if (done) break;
+    }
+    write(lineStart ? '.\r\n' : '\r\n.\r\n');
   }
 
   async function processLine(line) {
@@ -106,7 +140,8 @@ function handleConnection(socket) {
         if (!requireAuth()) return;
         const m = messages[parseInt(arg) - 1];
         if (!m || m.deleted) { write('-ERR no such message\r\n'); return; }
-        const row = q.get('SELECT raw_eml, body_text, body_html, subject, from_addr, to_addrs, delivered_at, message_id FROM messages WHERE id = ?', m.id);
+        const row = q.get('SELECT raw_path, raw_eml, body_text, body_html, subject, from_addr, to_addrs, delivered_at, message_id FROM messages WHERE id = ?', m.id);
+        if (row.raw_path) return sendFile(row.raw_path);
         const raw = row.raw_eml || buildMinimalEml(row);
         const buf = Buffer.from(raw, 'utf8');
         write(`+OK ${buf.length} octets\r\n`);
@@ -120,8 +155,9 @@ function handleConnection(socket) {
         const [n, k] = arg.split(/\s+/);
         const m = messages[parseInt(n) - 1];
         if (!m || m.deleted) { write('-ERR no such message\r\n'); return; }
-        const row = q.get('SELECT raw_eml, body_text FROM messages WHERE id = ?', m.id);
+        const row = q.get('SELECT raw_path, raw_eml, body_text FROM messages WHERE id = ?', m.id);
         const raw = row.raw_eml || buildMinimalEml(row);
+        if (row.raw_path) return sendFile(row.raw_path, Math.max(0, parseInt(k) || 0));
         const { header, body } = splitHeader(raw);
         const lines = body.split(/\r\n/).slice(0, parseInt(k) || 0);
         const escaped = (header + '\r\n' + lines.join('\r\n')).replace(/^\./gm, '..');

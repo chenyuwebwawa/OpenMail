@@ -1,6 +1,6 @@
 {
   "name": "openmail",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "OpenMail - 自托管开源邮件服务器套件：SMTP/IMAP/POP3/JMAP-ready、Webmail、管理后台、多域名、DKIM、反垃圾",
   "type": "module",
   "main": "server/index.js",
@@ -10,6 +10,7 @@
     "setup": "node server/setup.js",
     "langpacks": "node scripts/install-langpacks.mjs --status",
     "test": "node tests/e2e.mjs",
+    "test:mail": "node --test tests/mail-flow.mjs",
     "test:secret": "node tests/config-secret.mjs"
   },
   "keywords": [
@@ -31,11 +32,15 @@
     "node": ">=22.5.0"
   },
   "dependencies": {
+    "@zone-eu/mailsplit": "5.4.15",
+    "ali-oss": "^6.23.0",
+    "basic-ftp": "^6.2.6",
     "bcryptjs": "^3.0.2",
     "dkim-signer": "^0.2.2",
     "express": "^5.1.0",
     "mailauth": "^4.8.0",
     "mailparser": "^3.7.4",
+    "minio": "^8.0.7",
     "nodemailer": "^7.0.9",
     "qrcode": "^1.5.4",
     "selfsigned": "^3.0.1",

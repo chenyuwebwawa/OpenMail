@@ -23,6 +23,7 @@ import { startSMTPServers } from './smtp.js';
 import { startImapServer } from './imap.js';
 import { startPop3Server } from './pop3.js';
 import { startScheduler } from './mail/scheduler.js';
+import { scheduleUpdateChecks } from './update.js';
 import { ensureSystemFolders } from './mail/mailstore.js';
 import bcrypt from 'bcryptjs';
 
@@ -54,9 +55,9 @@ function firstRunInit() {
     ensureSystemFolders(u.id);
     const credPath = path.join(config.dataDir, 'admin-credentials.txt');
     fs.writeFileSync(credPath,
-      `OpenMail 管理员账号（首次启动自动生成，请妥善保管并尽快修改密码）\n地址: ${adminAddr}\n密码: ${password}\n`);
+      `OpenMail 管理员账号（首次启动自动生成，请妥善保管并尽快修改密码）\n地址: ${adminAddr}\n密码: ${password}\n`, { mode: 0o600 });
     console.log('='.repeat(60));
-    console.log(`[init] 已创建管理员: ${adminAddr} / ${password}`);
+    console.log(`[init] 已创建管理员: ${adminAddr}`);
     console.log(`[init] 凭据已保存至: ${credPath}`);
     console.log('='.repeat(60));
   }
@@ -102,7 +103,9 @@ app.use((err, req, res, next) => {
 });
 
 // ---------- 启动 ----------
-const httpServer = http.createServer(app);
+// 允许持续传输大附件，仍限制请求头等待时间。上传路由另设空闲超时。
+const httpOptions = { requestTimeout: 24 * 3600_000, headersTimeout: 60000 };
+const httpServer = http.createServer(httpOptions, app);
 httpServer.on('error', (err) => {
   if (err.code === 'EADDRINUSE') {
     console.error(`[http] 端口 ${config.httpPort} 已被其他进程占用！`);
@@ -121,7 +124,7 @@ if (config.httpsPort > 0) {
     ? { cert: fs.readFileSync(config.tlsCert), key: fs.readFileSync(config.tlsKey) }
     : getTLSContext();
   if (ctx) {
-    https.createServer({ key: ctx.key, cert: ctx.cert }, app).listen(config.httpsPort, () => {
+    https.createServer({ ...httpOptions, key: ctx.key, cert: ctx.cert }, app).listen(config.httpsPort, () => {
       console.log(`[https] HTTPS 已启用: https://localhost:${config.httpsPort}`);
     });
   }
@@ -131,6 +134,7 @@ startSMTPServers();
 startImapServer();
 startPop3Server();
 startScheduler();
+scheduleUpdateChecks();
 
 process.on('uncaughtException', (err) => console.error('[uncaught]', err));
 process.on('unhandledRejection', (err) => console.error('[unhandled]', err));

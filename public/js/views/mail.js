@@ -1,6 +1,8 @@
 // 邮箱视图：三栏布局（文件夹 / 列表 / 阅读）+ 批量操作 + 拖拽 + 搜索（i18n 已接入）
 import { API, icon, toast, esc, fmtDate, fmtFull, fmtBytes, avatarHtml, displayNameOf } from '../api.js';
 import { t } from '../i18n.js';
+import { aiBar, bindReadAI } from '../ai-tools.js';
+import { sanitizeHtml } from '../mail-content.js';
 import { openCompose } from './compose.js';
 
 const FOLDER_ICONS = { inbox: 'inbox', sent: 'send', drafts: 'draft', trash: 'trash', junk: 'junk', archive: 'archive', custom: 'folder' };
@@ -17,6 +19,9 @@ const state = {
   page: 1,
   total: 0,
   pollTimer: null,
+  listVersion: 0,
+  readVersion: 0,
+  showJunk: false,
 };
 
 // 全局刷新事件（写信用）
@@ -33,7 +38,9 @@ function folderName(f) {
 }
 
 export function render(main, route, params) {
-  state.folderId = null;
+  Object.assign(state, { folderId: null, messages: [], search: '', page: 1, starredOnly: false, showJunk: false });
+  state.readVersion++;
+  state.listVersion++;
   state.selected = new Set();
   state.current = null;
   main.innerHTML = `<div class="mail-layout" id="mail-layout">
@@ -44,7 +51,7 @@ export function render(main, route, params) {
 
   if (state.pollTimer) clearInterval(state.pollTimer);
   state.pollTimer = setInterval(async () => {
-    if (document.hidden) return;
+    if (document.hidden || !document.getElementById('folder-pane')) return;
     try { await loadFolders(); } catch {}
   }, 25000);
 
@@ -136,6 +143,9 @@ function renderFolders() {
 
 async function switchFolder(fid) {
   state.folderId = fid;
+  state.messages = [];
+  state.readVersion++;
+  state.showJunk = false;
   state.selected.clear();
   state.search = '';
   state.starredOnly = false;
@@ -150,9 +160,12 @@ async function switchFolder(fid) {
 
 // ---------- 列表 ----------
 async function loadMessages() {
+  const version = ++state.listVersion;
   try {
     const q = state.search ? `&q=${encodeURIComponent(state.search)}` : '';
     const r = await API.get(`/messages?folderId=${state.folderId || ''}&page=${state.page}&pageSize=50${q}${state.starredOnly ? '&starred=1' : ''}${state.unreadOnly ? '&unread=1' : ''}`);
+    if (state.listVersion !== version) return;
+    state.selected = new Set(r.messages.filter(m => state.selected.has(m.id)).map(m => m.id));
     if (r.searchAll) {
       state.messages = r.messages;
       state.total = r.messages.length;
@@ -172,15 +185,18 @@ function renderList() {
   const pane = document.getElementById('list-pane');
   if (!pane) return;
   const folder = state.folders.find(f => f.id === state.folderId);
-  const isDrafts = folder?.type === 'drafts';
-  const title = state.search ? state.search : (folder ? esc(folderName(folder)) : '');
-  const allSel = state.messages.length > 0 && state.messages.every(m => state.selected.has(m.id));
+  const isDrafts = !state.search && folder?.type === 'drafts';
+  const folded = state.search ? state.messages.filter(m => m.folder_type === 'junk') : [];
+  const normal = folded.length ? state.messages.filter(m => m.folder_type !== 'junk') : state.messages;
+  const visible = state.showJunk ? state.messages : normal;
+  const allSel = visible.length > 0 && visible.every(m => state.selected.has(m.id));
+  const junkAction = state.search ? '' : reportButton(folder?.type, true);
 
   pane.innerHTML = `
     <div class="list-toolbar">
       <div class="row">
         <button class="btn btn-icon btn-ghost m-folders" id="m-folders" title="${t('mail.folders')}">${icon('folder')}</button>
-        <button class="btn btn-primary" id="compose-btn" style="flex-shrink:0" title="${title}">${icon('plus')} ${t('mail.compose')}</button>
+        <button class="btn btn-primary" id="compose-btn" style="flex-shrink:0" title="${t('mail.compose')}">${icon('plus')} ${t('mail.compose')}</button>
         <div class="search-box">${icon('search')}<input class="input" id="search-input" placeholder="${t('mail.search')}" value="${esc(state.search)}"></div>
         <button class="btn btn-icon btn-ghost" id="refresh" title="${t('admin.refresh')}">${icon('refresh')}</button>
       </div>
@@ -188,18 +204,21 @@ function renderList() {
         <button class="btn btn-sm" id="sel-all">${allSel ? t('mail.select_all') + ' ✓' : t('mail.select_all')}</button>
         <button class="btn btn-sm" id="f-star" title="${t('mail.star_filter')}">${icon('star')}</button>
         <div class="sep"></div>
-        ${batchBtns(isDrafts)}
+        ${batchBtns(isDrafts)}${junkAction}
       </div>
     </div>
     <div class="msg-list" id="msg-list">
-      ${state.messages.length ? state.messages.map(rowHtml).join('') : emptyHtml()}
+      ${state.messages.length ? normal.map(rowHtml).join('') : emptyHtml()}
+      ${folded.length ? `<button class="junk-toggle" id="show-junk" aria-expanded="${state.showJunk}">
+        ${icon('junk')} ${t(state.showJunk ? 'mail.hide_junk' : 'mail.show_junk', { n: folded.length })}
+      </button>${state.showJunk ? folded.map(rowHtml).join('') : ''}` : ''}
     </div>
     <button class="compose-fab" id="compose-fab" title="${t('mail.compose')}">${icon('plus')}</button>
     <div class="list-foot">
       <span>${t('mail.count', { n: state.total })}</span>
       <span style="display:flex;gap:6px">
         <button class="btn btn-sm btn-ghost" id="prev" ${state.page <= 1 ? 'disabled' : ''}>${t('mail.page_prev')}</button>
-        <button class="btn btn-sm btn-ghost" id="next" ${state.page * 50 >= state.total ? 'disabled' : ''}>${t('mail.page_next')}</button>
+        <button class="btn btn-sm btn-ghost" id="next" ${state.search || state.page * 50 >= state.total ? 'disabled' : ''}>${t('mail.page_next')}</button>
       </span>
     </div>`;
 
@@ -210,14 +229,29 @@ function renderList() {
   pane.querySelector('#m-folders').addEventListener('click', () => document.getElementById('mail-layout')?.classList.toggle('folder-open'));
   const si = pane.querySelector('#search-input');
   let deb;
+  const search = () => {
+    if (!si.isConnected) return;
+    state.search = si.value.trim();
+    state.page = 1;
+    state.showJunk = false;
+    state.selected.clear();
+    loadMessages();
+  };
   si.addEventListener('input', () => {
     clearTimeout(deb);
-    deb = setTimeout(() => { state.search = si.value.trim(); state.page = 1; loadMessages(); }, 350);
+    deb = setTimeout(search, 350);
   });
-  si.addEventListener('keydown', e => { if (e.key === 'Enter') { state.search = si.value.trim(); loadMessages(); } });
+  si.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.isComposing) { clearTimeout(deb); search(); }
+  });
+  pane.querySelector('#show-junk')?.addEventListener('click', () => {
+    state.showJunk = !state.showJunk;
+    if (!state.showJunk) folded.forEach(m => state.selected.delete(m.id));
+    renderList();
+  });
   pane.querySelector('#sel-all').addEventListener('click', () => {
     if (allSel) state.selected.clear();
-    else state.messages.forEach(m => state.selected.add(m.id));
+    else visible.forEach(m => state.selected.add(m.id));
     renderList();
   });
   pane.querySelector('#f-star').addEventListener('click', () => { state.starredOnly = !state.starredOnly; state.page = 1; loadMessages(); });
@@ -260,6 +294,28 @@ function renderList() {
   });
 }
 
+function reportButton(type, batch = false) {
+  if (!['junk', 'inbox', 'archive', 'custom'].includes(type)) return '';
+  const action = type === 'junk' ? 'not_junk' : 'junk';
+  return `<button class="btn btn-sm" ${batch ? 'data-batch' : 'data-report'}="${action}" title="${esc(t('mail.' + action + '_hint'))}">
+    ${icon(type === 'junk' ? 'inbox' : 'junk')} ${t('mail.' + action)}
+  </button>`;
+}
+
+async function report(ids, action) {
+  try {
+    const r = await API.post('/messages/batch', { ids, action });
+    if (ids.includes(state.current?.id)) {
+      state.current = null;
+      closeMobileRead();
+      renderRead();
+    }
+    state.selected.clear();
+    await Promise.all([loadFolders(), loadMessages()]);
+    toast(t('mail.' + action + '_done', { n: r.changed }), 'ok');
+  } catch (e) { toast(e.message, 'err'); }
+}
+
 function batchBtns(isDrafts) {
   return `
     <button class="btn btn-sm" data-batch="read">${icon('check')} ${t('mail.read')}</button>
@@ -277,8 +333,9 @@ function bindBatchBtns(pane, isDrafts) {
   pane.querySelectorAll('[data-batch]').forEach(btn => {
     btn.addEventListener('click', async () => {
       const ids = [...state.selected];
-      if (!ids.length) return toast(t('compose.need_rcpt'), 'err');
+      if (!ids.length) return toast(t('mail.pick'), 'err');
       const action = btn.dataset.batch;
+      if (action === 'junk' || action === 'not_junk') return report(ids, action);
       if (action === 'delete_forever' && !confirm(t('confirm.delete_drafts', { n: ids.length }))) return;
       if (action === 'trash' && !confirm(t('confirm.move_trash', { n: ids.length }))) return;
       await API.post('/messages/batch', { ids, action });
@@ -292,7 +349,8 @@ function bindBatchBtns(pane, isDrafts) {
 
 function rowHtml(m) {
   const folder = state.folders.find(f => f.id === state.folderId);
-  const isDraft = m.is_draft || folder?.type === 'drafts';
+  const isDraft = m.is_draft;
+  const junk = (m.folder_type || folder?.type) === 'junk';
   const subject = m.subject || t('mail.no_subject');
   return `
     <div class="msg-item ${m.is_read ? '' : 'unread'} ${state.selected.has(m.id) ? 'selected' : ''}" data-id="${m.id}">
@@ -310,7 +368,7 @@ function rowHtml(m) {
           <span class="m-date">${fmtDate(m.scheduled_at || m.delivered_at)}</span>
         </div>
         <div class="m-subject">${esc(subject)}</div>
-        <div class="m-snip">${esc(m.snippet || '')}</div>
+        ${junk ? '' : `<div class="m-snip">${esc(m.snippet || '')}</div>`}
       </div>
     </div>`;
 }
@@ -321,8 +379,10 @@ function emptyHtml() {
 
 // ---------- 阅读 ----------
 async function openMessage(id, peek = false) {
+  const version = ++state.readVersion;
   try {
     const r = await API.get(`/messages/${id}${peek ? '?peek=1' : ''}`);
+    if (state.readVersion !== version) return;
     state.current = r.message;
     if (window.matchMedia('(max-width: 768px)').matches) {
       document.getElementById('mail-layout')?.classList.add('reading');
@@ -339,23 +399,21 @@ function closeMobileRead() {
   document.getElementById('mail-layout')?.classList.remove('reading');
 }
 
-function sanitizeHtml(html) {
-  const doc = new DOMParser().parseFromString(html, 'text/html');
-  doc.querySelectorAll('script,style,iframe,object,embed,link,meta,form').forEach(el => el.remove());
-  doc.querySelectorAll('*').forEach(el => {
-    for (const attr of [...el.attributes]) {
-      if (/^on/i.test(attr.name)) el.removeAttribute(attr.name);
-      if (/^href|src$/i.test(attr.name) && /^\s*javascript:/i.test(attr.value)) el.removeAttribute(attr.name);
-    }
-    if (el.tagName === 'A') { el.setAttribute('target', '_blank'); el.setAttribute('rel', 'noopener noreferrer'); }
-    const src = el.getAttribute('src') || '';
-    const cidMatch = src.match(/^cid:(.+)/i);
-    if (cidMatch) {
-      const att = (state.current?.attachments || []).find(a => a.content_id && a.content_id.includes(cidMatch[1]));
-      if (att) el.setAttribute('src', `/api/attachments/${att.id}/inline`);
-    }
-  });
-  return doc.body.innerHTML;
+function messageContent(m, junk) {
+  const html = m.body_html ? sanitizeHtml(m.body_html, { attachments: m.attachments, junk })
+    : '<pre style="white-space:pre-wrap;font-family:inherit">' + esc(m.body_text || t('mail.empty_mail')) + '</pre>';
+  const files = (m.attachments || []).filter(a => !a.is_inline);
+  return `<div class="read-content" id="read-content">${html}</div>
+    ${files.length ? `<div class="atch-list">${files.map(a => `
+      <div class="atch-item">${icon('file')}
+        <div class="meta"><div class="n">${esc(a.filename)}</div><div class="s">${fmtBytes(a.size)}</div></div>
+        <a class="btn btn-icon btn-ghost" href="/api/attachments/${a.id}/download" title="${t('compose.attach')}">${icon('download')}</a>
+      </div>`).join('')}</div>` : ''}`;
+}
+
+function authLabel(value) {
+  if (!value || value === 'unavailable' || value === 'authentication unavailable' || value.includes('undefined=undefined')) return t('mail.auth_unknown');
+  return value;
 }
 
 function renderRead() {
@@ -368,7 +426,10 @@ function renderRead() {
   }
   const folder = state.folders.find(f => f.id === m.folder_id);
   const isDraft = !!m.is_draft;
-  const junk = folder?.type === 'junk' || m.spam_score >= 5;
+  const junk = folder?.type === 'junk';
+  m.isJunk = junk;
+  const reason = (m.spam_reason || '').split(':')[0];
+  const why = reason ? t('mail.reason_' + reason) : t('folder.junk');
   const scheduled = m.is_draft && m.scheduled_at && m.send_status === '';
 
   pane.innerHTML = `
@@ -383,17 +444,14 @@ function renderRead() {
         <button class="btn btn-sm" id="a-replyall">${t('mail.replyall')}</button>
         <button class="btn btn-sm" id="a-forward">${icon('forward')} ${t('mail.forward')}</button>
         <div class="sep" style="width:1px;height:18px;background:var(--border)"></div>
-        <button class="btn btn-sm" id="a-ai" style="border-color:var(--primary);color:var(--primary)">${icon('key')} ${t('ai.composer_btn')}</button>
+        ${reportButton(folder?.type)}
         <button class="btn btn-sm btn-icon" id="a-star" title="${t('mail.star')}"><span class="bl">${t('mail.star')}</span>${icon('star')}</button>
         <button class="btn btn-sm btn-icon" id="a-unread" title="${t('mail.mark_unread')}"><span class="bl">${t('mail.unread')}</span>${icon('check')}</button>
         <button class="btn btn-sm btn-icon" id="a-archive" title="${t('mail.archive')}"><span class="bl">${t('mail.archive')}</span>${icon('archive')}</button>
         <button class="btn btn-sm btn-icon" id="a-trash" title="${t('mail.delete')}"><span class="bl">${t('mail.delete')}</span>${icon('trash')}</button>
       `}
-      <span style="flex:1"></span>
-      <span style="font-size:11.5px;color:var(--text-3)" title="auth">${esc(m.auth_results || '')}</span>
     </div>
     <div class="read-body">
-      ${junk ? `<div class="junk-warn">${icon('alert')} ${t('mail.junk_warn', { score: Number(m.spam_score).toFixed(1) })}</div>` : ''}
       <div class="read-head">
         <h2>${esc(m.subject || t('mail.no_subject'))}</h2>
         <div class="rh-top">
@@ -405,15 +463,27 @@ function renderRead() {
           </div>
         </div>
       </div>
-      <div class="read-content" id="read-content">${
-        m.body_html ? sanitizeHtml(m.body_html) : '<pre style="white-space:pre-wrap;font-family:inherit">' + esc(m.body_text || t('mail.empty_mail')) + '</pre>'
-      }</div>
-      ${m.attachments?.length ? `<div class="atch-list">${m.attachments.filter(a => !a.is_inline).map(a => `
-        <div class="atch-item">${icon('file')}
-          <div class="meta"><div class="n">${esc(a.filename)}</div><div class="s">${fmtBytes(a.size)}</div></div>
-          <a class="btn btn-icon btn-ghost" href="/api/attachments/${a.id}/download" title="${t('compose.attach')}">${icon('download')}</a>
-        </div>`).join('')}</div>` : ''}
+      ${!isDraft && m.auth_results ? `<div class="auth-line">${esc(authLabel(m.auth_results))}</div>` : ''}
+      ${junk ? `<div class="junk-warn">${icon('alert')}<span>${esc(why)} · ${t('mail.junk_warn', { score: Number(m.spam_score).toFixed(1) })}</span></div>
+        <button class="btn btn-sm" id="expand-junk" aria-expanded="false">${t('mail.expand')}</button>` : ''}
+      <div id="mail-details" ${junk ? 'hidden' : ''}></div>
     </div>`;
+
+  const details = pane.querySelector('#mail-details');
+  const showDetails = () => {
+    details.hidden = false;
+    if (details.childElementCount) return;
+    details.innerHTML = (isDraft ? '' : aiBar()) + messageContent(m, junk);
+    if (!isDraft) bindReadAI(details, m, generated => openCompose({ mode: 'reply', msg: m, generated }));
+  };
+  if (!junk) showDetails();
+  pane.querySelector('#expand-junk')?.addEventListener('click', e => {
+    if (details.hidden) showDetails();
+    else details.hidden = true;
+    e.currentTarget.textContent = t(details.hidden ? 'mail.expand' : 'mail.collapse');
+    e.currentTarget.setAttribute('aria-expanded', String(!details.hidden));
+  });
+  pane.querySelector('[data-report]')?.addEventListener('click', e => report([m.id], e.currentTarget.dataset.report));
 
   const star = pane.querySelector('#a-star');
   if (star) {
@@ -426,7 +496,6 @@ function renderRead() {
     pane.querySelector('#a-reply').addEventListener('click', () => openCompose({ mode: 'reply', msg: m }));
     pane.querySelector('#a-replyall').addEventListener('click', () => openCompose({ mode: 'replyall', msg: m }));
     pane.querySelector('#a-forward').addEventListener('click', () => openCompose({ mode: 'forward', msg: m }));
-    pane.querySelector('#a-ai').addEventListener('click', () => openAIMailView(m));
     pane.querySelector('#a-unread').addEventListener('click', async () => {
       await API.post(`/messages/${m.id}/read`, { read: false });
       state.current = null;
@@ -455,82 +524,6 @@ function renderRead() {
     state.current = null;
     renderRead();
   });
-}
-
-// ---------- 阅读视图 AI（分析 / 翻译） ----------
-function openAIMailView(m) {
-  const m2 = modal({
-    title: t('ai.composer_btn') + ' · ' + t('ai.title'),
-    wide: true,
-    body: `
-      <div style="display:flex;gap:8px;margin-bottom:14px">
-        <button class="btn btn-sm btn-primary" data-maitab="analyze">${t('ai.analyze')}</button>
-        <button class="btn btn-sm" data-maitab="translate">${t('ai.translate')}</button>
-      </div>
-      <div id="mai-pane"><div class="spinner"></div></div>`,
-    footer: `<button class="btn" data-close>${t('contacts.cancel')}</button>`,
-  });
-  const pane = m2.el.querySelector('#mai-pane');
-  const mailText = () => (m.body_text || String(m.body_html || '').replace(/<[^>]+>/g, ' ')).slice(0, 12000);
-
-  const runAnalyze = async () => {
-    pane.innerHTML = `<div style="text-align:center;padding:20px"><span class="spinner"></span><div style="color:var(--text-3);font-size:12.5px">${t('ai.analyzing')}</div></div>`;
-    try {
-      const r = await API.post('/ai/analyze', { subject: m.subject, text: mailText(), lang: getLocale() });
-      const badge = (s) => `<span class="badge ${/urgent/i.test(s) ? 'badge-red' : /positive/i.test(s) ? 'badge-green' : /negative/i.test(s) ? 'badge-red' : 'badge-blue'}">${esc(s)}</span>`;
-      const section = (title, items) => items?.length ? `
-        <div style="margin-top:12px"><div style="font-weight:700;font-size:12.5px;margin-bottom:6px">${title}</div>
-        <ul style="padding-left:20px;line-height:1.9">${items.map(i => `<li>${esc(i)}</li>`).join('')}</ul></div>` : '';
-      pane.innerHTML = `
-        <div style="border:1px solid var(--border);border-radius:9px;padding:14px">
-          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b>${t('ai.summary')}</b>${r.sentiment ? badge(r.sentiment) : ''}</div>
-          <p style="margin-top:8px;line-height:1.8">${esc(r.summary || '-')}</p>
-          ${section(t('ai.key_points'), r.key_points)}
-          ${section(t('ai.action_items'), r.action_items)}
-          ${r.suggested_reply_hint ? `<div style="margin-top:12px;padding:10px 13px;background:var(--primary-soft);border-radius:8px;font-size:13px">💡 <b>${t('ai.reply_hint')}:</b> ${esc(r.suggested_reply_hint)}</div>` : ''}
-        </div>
-        <div style="display:flex;gap:9px;margin-top:14px">
-          <button class="btn btn-primary" id="mai-reply">${icon('reply')} ${t('mail.reply')}</button>
-        </div>`;
-      pane.querySelector('#mai-reply').addEventListener('click', () => { m2.close(); openCompose({ mode: 'reply', msg: m }); });
-    } catch (e) {
-      pane.innerHTML = `<div class="empty-state">${icon('alert')}<div>${esc(e.message)}</div><div style="font-size:12px">${t('ai.sub')}</div></div>`;
-    }
-  };
-
-  const runTranslate = () => {
-    const LANGS = [['zh', '简体中文'], ['en', 'English'], ['fr', 'Français'], ['es', 'Español'], ['pt', 'Português'], ['ru', 'Русский'], ['ar', 'العربية'], ['hi', 'हिन्दी'], ['bn', 'বাংলা'], ['ur', 'اردو'], ['ja', '日本語'], ['de', 'Deutsch']];
-    pane.innerHTML = `
-      <div class="form-row" style="align-items:flex-end">
-        <div class="field"><label>${t('ai.translate_to')}</label><select class="input" id="mai-lang">
-          ${LANGS.map(([c, n]) => `<option value="${c}" ${c === getLocale() ? 'selected' : ''}>${n}</option>`).join('')}
-        </select></div>
-      </div>
-      <div id="mai-out" style="display:none;border:1px solid var(--border);border-radius:9px;padding:14px;max-height:280px;overflow:auto;font-size:13.5px;line-height:1.8;white-space:pre-wrap"></div>
-      <div style="display:flex;gap:9px;margin-top:12px;align-items:center">
-        <button class="btn btn-primary" id="mai-go">${t('ai.translate')}</button>
-        <span id="mai-status" style="font-size:12px;color:var(--text-3)"></span>
-      </div>`;
-    pane.querySelector('#mai-go').addEventListener('click', async () => {
-      const btn = pane.querySelector('#mai-go');
-      btn.disabled = true;
-      pane.querySelector('#mai-status').textContent = t('ai.generating');
-      try {
-        const r = await API.post('/ai/translate', { text: mailText(), targetLang: pane.querySelector('#mai-lang').value });
-        const out = pane.querySelector('#mai-out');
-        out.textContent = r.translated;
-        out.style.display = 'block';
-        pane.querySelector('#mai-status').textContent = '';
-      } catch (e) { pane.querySelector('#mai-status').textContent = '✗ ' + e.message; }
-      btn.disabled = false;
-    });
-  };
-
-  m2.el.querySelectorAll('[data-maitab]').forEach(b => b.addEventListener('click', () => {
-    m2.el.querySelectorAll('[data-maitab]').forEach(x => x.classList.toggle('btn-primary', x === b));
-    (b.dataset.maitab === 'analyze' ? runAnalyze : runTranslate)();
-  }));
-  runAnalyze();
 }
 
 export function gotoFolder(type) {

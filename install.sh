@@ -106,7 +106,7 @@ chown -R "${SERVICE_USER}:${SERVICE_USER}" "${INSTALL_DIR}"
 
 # ---------- 5. 依赖 + .env ----------
 c_info "安装 npm 依赖（跳过开发依赖）…"
-sudo -u "${SERVICE_USER}" npm install --omit=dev --no-audit --no-fund >/dev/null
+sudo -u "${SERVICE_USER}" npm ci --omit=dev --no-audit --no-fund >/dev/null
 
 if [[ ! -f .env ]]; then
   c_info "生成 .env …"

@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { db, q, now } from '../db.js';
 import { config } from '../config.js';
+import { junkReason, normalizePattern, setSenderRule } from './antispam.js';
 
 // 邮件事件总线（IMAP IDLE 等实时通知用）
 export const mailEvents = new EventEmitter();
@@ -114,18 +115,6 @@ export function applyUserFilters(userId, meta) {
   return res;
 }
 
-// ---------- 黑名单 ----------
-export function isBlacklisted(userId, fromAddr) {
-  const addr = String(fromAddr || '').toLowerCase();
-  if (!addr) return false;
-  const domain = addr.split('@')[1] || '';
-  const rows = q.all('SELECT user_id, pattern FROM blacklist WHERE user_id IS NULL OR user_id = ?', userId);
-  return rows.some(r => {
-    const p = String(r.pattern).toLowerCase().trim();
-    return p && (addr === p || domain === p || addr.endsWith('@' + p));
-  });
-}
-
 // ---------- 写入邮件（投递 / 发送共用）----------
 export function makeSnippet(text, html) {
   const src = text || String(html || '').replace(/<[^>]+>/g, ' ');
@@ -149,18 +138,13 @@ export function storeMessage(userId, meta, attachments = [], opts = {}) {
     ? { folderId: null, isRead: 0, isStarred: 0, isJunk: 0 }
     : applyUserFilters(userId, meta);
 
-  let folderId = opts.folderId || filterRes.folderId;
-  if (!folderId) {
-    const type = opts.folderType || (filterRes.isJunk ? 'junk' : 'inbox');
-    folderId = getFolderByType(userId, type).id;
-  }
-  if (opts.isDraft) folderId = getFolderByType(userId, 'drafts').id;
+  const reason = opts.skipFilters || opts.folderId || opts.isDraft ? '' : junkReason(userId, meta, filterRes);
+  const folderId = opts.isDraft ? getFolderByType(userId, 'drafts').id
+    : reason ? getFolderByType(userId, 'junk').id
+    : opts.folderId || filterRes.folderId || getFolderByType(userId, opts.folderType || 'inbox').id;
 
   const threadId = opts.noThread ? null : resolveThread(userId, meta);
   const score = meta.spamScore ?? 0;
-  const junkFolder = getFolderByType(userId, 'junk');
-  const forcedJunk = config.antispam.enabled && score >= config.antispam.junkThreshold && !opts.isOutgoing;
-  if (forcedJunk && !opts.folderId && !filterRes.folderId) folderId = junkFolder.id;
 
   const ts = meta.date || now();
   // 分配文件夹内递增 UID（IMAP 用）
@@ -170,16 +154,16 @@ export function storeMessage(userId, meta, attachments = [], opts = {}) {
   q.run(
     `INSERT INTO messages(user_id, folder_id, thread_id, uid, message_id, in_reply_to, refs,
        from_name, from_addr, to_addrs, cc_addrs, bcc_addrs, reply_to, subject, snippet,
-       body_text, body_html, raw_eml, size, is_read, is_starred, has_attachments,
-       spam_score, auth_results, delivered_at, scheduled_at, is_draft, send_status)
-     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-    userId, folderId, threadId, uid, meta.messageId || '', meta.inReplyTo || '', meta.references || '',
+       body_text, body_html, raw_eml, raw_path, size, is_read, is_starred, has_attachments,
+       spam_score, spam_reason, auth_results, delivered_at, scheduled_at, is_draft, send_status)
+     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    userId, folderId, threadId, uid, meta.messageId || '', meta.inReplyTo || '', [].concat(meta.references || []).join(' '),
     meta.fromName || '', meta.fromAddr || '', meta.toAddrs || '', meta.ccAddrs || '', meta.bccAddrs || '',
     meta.replyTo || '', meta.subject || '', makeSnippet(meta.bodyText, meta.bodyHtml),
-    meta.bodyText || '', meta.bodyHtml || '', meta.rawEml || null, meta.size || 0,
+    meta.bodyText || '', meta.bodyHtml || '', opts.rawEml || meta.rawEml || null, opts.rawPath || null, meta.size || 0,
     filterRes.isRead || (opts.isRead ? 1 : 0), filterRes.isStarred || 0,
     attachments.length > 0 ? 1 : 0,
-    score, meta.authResults || '', ts, meta.scheduledAt || null,
+    score, reason === 'score' && meta.spamDetails ? 'score: ' + meta.spamDetails : reason, meta.authResults || '', ts, meta.scheduledAt || null,
     opts.isDraft ? 1 : 0, opts.sendStatus || ''
   );
   const msgId = q.get('SELECT last_insert_rowid() AS id').id;
@@ -196,8 +180,16 @@ export function storeMessage(userId, meta, attachments = [], opts = {}) {
 }
 
 // ---------- 列表 / 搜索 ----------
+// 列表不需要正文和可能包含数十 MiB 附件的 MIME 报文。
+const listColumns = `m.id, m.user_id, m.folder_id, m.thread_id, m.uid, m.message_id,
+  m.from_name, m.from_addr, m.to_addrs, m.cc_addrs, m.subject, m.snippet, m.size,
+  m.is_read, m.is_starred, m.is_answered, m.is_forwarded, m.is_draft, m.has_attachments,
+  m.spam_score, m.spam_reason, CASE WHEN m.auth_results LIKE '%undefined=undefined%'
+    THEN 'unavailable' ELSE m.auth_results END AS auth_results,
+  m.delivered_at, m.scheduled_at, m.send_status, m.send_error`;
+
 export function listMessages(userId, folderId, { offset = 0, limit = 50, q: search = '', starred = false, unread = false, threadMode = false } = {}) {
-  let sql = `SELECT m.* FROM messages m WHERE m.user_id = ? AND m.folder_id = ?`;
+  let sql = `SELECT ${listColumns} FROM messages m WHERE m.user_id = ? AND m.folder_id = ?`;
   const args = [userId, folderId];
   if (search) {
     sql += ` AND (m.subject LIKE ? OR m.from_addr LIKE ? OR m.from_name LIKE ? OR m.to_addrs LIKE ? OR m.body_text LIKE ? OR m.snippet LIKE ?)`;
@@ -211,18 +203,19 @@ export function listMessages(userId, folderId, { offset = 0, limit = 50, q: sear
   return q.all(sql, ...args);
 }
 
-export function countFolder(userId, folderId) {
+export function countFolder(userId, folderId, starred = false, unread = false) {
   const row = q.get(
-    'SELECT COUNT(*) AS total, SUM(CASE WHEN is_read = 0 THEN 1 ELSE 0 END) AS unread FROM messages WHERE user_id = ? AND folder_id = ? AND is_draft = 0',
+    `SELECT COUNT(*) AS total FROM messages WHERE user_id = ? AND folder_id = ?
+    ${starred ? 'AND is_starred = 1' : ''} ${unread ? 'AND is_read = 0' : ''}`,
     userId, folderId
   );
-  return { total: row?.total || 0, unread: row?.unread || 0 };
+  return { total: row.total };
 }
 
 export function searchAllFolders(userId, search, limit = 100) {
   const like = `%${search}%`;
   return q.all(
-    `SELECT m.*, f.name AS folder_name, f.type AS folder_type FROM messages m
+    `SELECT ${listColumns}, f.name AS folder_name, f.type AS folder_type FROM messages m
      JOIN folders f ON f.id = m.folder_id
      WHERE m.user_id = ?
        AND (m.subject LIKE ? OR m.from_addr LIKE ? OR m.from_name LIKE ? OR m.to_addrs LIKE ? OR m.body_text LIKE ?)
@@ -233,22 +226,54 @@ export function searchAllFolders(userId, search, limit = 100) {
 
 // ---------- 批量操作 ----------
 function getMsg(userId, id) {
-  return q.get('SELECT * FROM messages WHERE id = ? AND user_id = ?', id, userId);
+  return q.get(`SELECT ${listColumns}, m.in_reply_to, m.refs, m.bcc_addrs, m.reply_to, m.body_text, m.body_html
+    FROM messages m WHERE m.id = ? AND m.user_id = ?`, id, userId);
 }
 
 export function moveMessages(userId, ids, destFolderId) {
   const dest = q.get('SELECT id FROM folders WHERE id = ? AND user_id = ?', destFolderId, userId);
   if (!dest) throw new Error('目标文件夹不存在');
   const ph = ids.map(() => '?').join(',');
-  q.run(`UPDATE messages SET folder_id = ? WHERE user_id = ? AND id IN (${ph})`, destFolderId, userId, ...ids);
+  // 移入目标文件夹时重新分配 IMAP UID，避免与已有邮件冲突。
+  const rows = q.all(`SELECT id FROM messages WHERE user_id = ? AND folder_id <> ? AND id IN (${ph})`, userId, dest.id, ...ids);
+  if (!rows.length) return;
+  const { uid_next } = q.get('UPDATE folders SET uid_next = uid_next + ? WHERE id = ? RETURNING uid_next', rows.length, dest.id);
+  const move = db.prepare('UPDATE messages SET folder_id = ?, uid = ?, imap_deleted = 0 WHERE id = ? AND user_id = ?');
+  rows.forEach((row, i) => move.run(dest.id, uid_next - rows.length + i, row.id, userId));
+}
+
+export function reportJunk(userId, ids, junk) {
+  const rows = q.all(
+    `SELECT m.id, m.from_addr FROM messages m JOIN folders f ON f.id = m.folder_id
+      WHERE m.user_id = ? AND m.id IN (${ids.map(() => '?').join(',')}) AND m.is_draft = 0
+      AND ${junk ? "f.type IN ('inbox','archive','custom')" : "f.type = 'junk'"}`,
+    userId, ...ids);
+  if (!rows.length) return 0;
+  db.exec('BEGIN');
+  try {
+    const senders = new Set(rows.map(m => normalizePattern(m.from_addr)));
+    for (const sender of senders) {
+      if (sender.includes('@')) setSenderRule(userId, sender, !junk);
+    }
+    const dest = getFolderByType(userId, junk ? 'junk' : 'inbox');
+    moveMessages(userId, rows.map(m => m.id), dest.id);
+    for (const m of rows) {
+      q.run('UPDATE messages SET spam_reason = ? WHERE id = ? AND user_id = ?', junk ? 'manual' : '', m.id, userId);
+    }
+    db.exec('COMMIT');
+    return rows.length;
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
 }
 
 export function trashMessages(userId, ids) {
   const trash = getFolderByType(userId, 'trash');
   const ph = ids.map(() => '?').join(',');
-  // 已在垃圾箱的 → 彻底删除
-  q.run(`DELETE FROM messages WHERE user_id = ? AND folder_id = ? AND id IN (${ph})`, userId, trash.id, ...ids);
-  q.run(`UPDATE messages SET folder_id = ? WHERE user_id = ? AND id IN (${ph})`, trash.id, userId, ...ids);
+  const deleted = q.all(`SELECT id FROM messages WHERE user_id = ? AND folder_id = ? AND id IN (${ph})`, userId, trash.id, ...ids);
+  if (deleted.length) deleteForever(userId, deleted.map(m => m.id));
+  moveMessages(userId, ids, trash.id);
 }
 
 export function deleteForever(userId, ids) {
@@ -291,9 +316,10 @@ export function emptyFolder(userId, folderType) {
 export function archiveRead(userId) {
   const inbox = getFolderByType(userId, 'inbox');
   const archive = getFolderByType(userId, 'archive');
-  const r = q.run('UPDATE messages SET folder_id = ? WHERE user_id = ? AND folder_id = ? AND is_read = 1 AND is_starred = 0',
-    archive.id, userId, inbox.id);
-  return r.changes;
+  const ids = q.all('SELECT id FROM messages WHERE user_id = ? AND folder_id = ? AND is_read = 1 AND is_starred = 0',
+    userId, inbox.id).map(row => row.id);
+  for (let i = 0; i < ids.length; i += 500) moveMessages(userId, ids.slice(i, i + 500), archive.id);
+  return ids.length;
 }
 
 export function getMessageFull(userId, id) {
@@ -308,7 +334,7 @@ export function getMessageFull(userId, id) {
 
 export function scheduledDue() {
   return q.all(
-    `SELECT m.*, u.address AS sender_address, u.display_name AS sender_name
+    `SELECT ${listColumns}, m.bcc_addrs, m.body_text, m.body_html, m.in_reply_to, m.refs
      FROM messages m JOIN users u ON u.id = m.user_id
      WHERE m.is_draft = 1 AND m.scheduled_at IS NOT NULL AND m.scheduled_at <= ? AND m.folder_id = (SELECT id FROM folders WHERE user_id = m.user_id AND type = 'drafts')
        AND m.send_status = ''`,

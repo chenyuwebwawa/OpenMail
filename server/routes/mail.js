@@ -1,13 +1,17 @@
 // 邮件相关路由：文件夹 / 列表 / 详情 / 草稿 / 发送 / 批量操作 / 附件 / 搜索
 import { Router } from 'express';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { pipeline } from 'node:stream/promises';
+import { config } from '../config.js';
+import { persistAttachment, attachmentStream } from '../mail/storage.js';
 import fs from 'node:fs';
 import { q, now, audit, getSetting } from '../db.js';
 import { requireAuth, logAudit } from '../util/auth.js';
 import {
-  listMessages, searchAllFolders, getMessageFull, moveMessages, trashMessages,
+  listMessages, searchAllFolders, getMessageFull, moveMessages, trashMessages, reportJunk,
   deleteForever, setFlags, emptyFolder, archiveRead, countFolder, getFolderByType,
-  getOrCreateCustomFolder, ensureSystemFolders, saveAttachmentBuffer, makeSnippet,
+  getOrCreateCustomFolder, ensureSystemFolders, makeSnippet,
 } from '../mail/mailstore.js';
 import { sendMessage } from '../mail/outbound.js';
 import { resolveRcpt } from '../mail/delivery.js';
@@ -20,7 +24,7 @@ router.get('/folders', requireAuth(), (req, res) => {
   const folders = q.all('SELECT * FROM folders WHERE user_id = ? ORDER BY sort_order, id', req.user.id);
   const result = folders.map(f => {
     const c = q.get(
-      "SELECT COUNT(*) AS total, SUM(CASE WHEN is_read = 0 THEN 1 ELSE 0 END) AS unread, SUM(CASE WHEN is_starred = 1 THEN 1 ELSE 0 END) AS starred FROM messages WHERE user_id = ? AND folder_id = ? AND is_draft = 0",
+      "SELECT COUNT(*) AS total, SUM(CASE WHEN is_read = 0 THEN 1 ELSE 0 END) AS unread, SUM(CASE WHEN is_starred = 1 THEN 1 ELSE 0 END) AS starred FROM messages WHERE user_id = ? AND folder_id = ?",
       req.user.id, f.id
     );
     return { ...f, total: c.total || 0, unread: c.unread || 0, starred: c.starred || 0 };
@@ -69,12 +73,13 @@ router.get('/messages', requireAuth(), (req, res) => {
     ? q.get('SELECT * FROM folders WHERE id = ? AND user_id = ?', fid, req.user.id)
     : getFolderByType(req.user.id, 'inbox');
   if (!folder) return res.status(404).json({ error: '文件夹不存在' });
-  const offset = (Math.max(1, parseInt(page)) - 1) * parseInt(pageSize);
+  const limit = Math.max(1, Math.min(200, parseInt(pageSize) || 50));
+  const offset = (Math.max(1, parseInt(page) || 1) - 1) * limit;
   const messages = listMessages(req.user.id, folder.id, {
-    offset, limit: Math.min(200, parseInt(pageSize)), q: String(search || ''),
+    offset, limit, q: String(search || ''),
     starred: starred === '1', unread: unread === '1',
   });
-  const counts = countFolder(req.user.id, folder.id);
+  const counts = countFolder(req.user.id, folder.id, starred === '1', unread === '1');
   res.json({ messages, total: counts.total, folder });
 });
 
@@ -123,7 +128,7 @@ router.post('/messages/:id/flags', requireAuth(), (req, res) => {
 
 // ---------- 批量操作 ----------
 router.post('/messages/batch', requireAuth(), (req, res) => {
-  const ids = (req.body?.ids || []).map(Number).filter(Number.isFinite);
+  const ids = Array.isArray(req.body?.ids) ? [...new Set(req.body.ids.map(Number).filter(Number.isSafeInteger))] : [];
   const action = req.body?.action;
   if (!ids.length) return res.status(400).json({ error: '未选择邮件' });
   switch (action) {
@@ -131,6 +136,13 @@ router.post('/messages/batch', requireAuth(), (req, res) => {
     case 'unread': setFlags(req.user.id, ids, { is_read: false }); break;
     case 'star': setFlags(req.user.id, ids, { is_starred: true }); break;
     case 'unstar': setFlags(req.user.id, ids, { is_starred: false }); break;
+    case 'junk':
+    case 'not_junk': {
+      const changed = reportJunk(req.user.id, ids, action === 'junk');
+      if (!changed) return res.status(400).json({ error: '请选择符合条件的邮件' });
+      logAudit(req, 'mail.batch', `${action} ${changed} 封`);
+      return res.json({ ok: true, changed });
+    }
     case 'move': moveMessages(req.user.id, ids, parseInt(req.body?.folderId)); break;
     case 'trash': trashMessages(req.user.id, ids); break;
     case 'delete_forever': deleteForever(req.user.id, ids); break;
@@ -179,27 +191,64 @@ router.delete('/drafts/:id', requireAuth(), (req, res) => {
 });
 
 // ---------- 附件 ----------
-router.post('/attachments', requireAuth(), (req, res) => {
-  const { draftId, filename, contentType, data } = req.body || {};
-  if (!filename || !data) return res.status(400).json({ error: '参数缺失' });
-  const buf = Buffer.from(String(data), 'base64');
-  // 上限由管理员在管理面板设置（默认 25MB）
+// 附件落盘前预留空间，防止同一用户并行上传绕过配额。发送时再按整封编码后的大小校验。
+const pendingBytes = new Map();
+function reserveUpload(userId, size) {
+  const { available } = q.get(`SELECT quota_bytes - used_bytes - COALESCE((
+    SELECT SUM(a.size) FROM attachments a JOIN messages m ON m.id = a.message_id
+    WHERE m.user_id = users.id AND m.is_draft = 1), 0) AS available FROM users WHERE id = ?`, userId);
+  const total = (pendingBytes.get(userId) || 0) + size;
+  if (total > available) return false;
+  pendingBytes.set(userId, total);
+  return true;
+}
+
+// 浏览器按原始字节流上传，仍兼容旧客户端的 JSON + base64。
+router.post('/attachments', requireAuth(), async (req, res) => {
+  const binary = req.is('application/octet-stream');
+  const { draftId, filename, contentType, data } = (binary ? req.query : req.body) || {};
+  if (typeof filename !== 'string' || !filename || (!binary && !data)) return res.status(400).json({ error: '参数缺失' });
+  if (draftId && !q.get('SELECT id FROM messages WHERE id = ? AND user_id = ? AND is_draft = 1', Number(draftId), req.user.id)) {
+    return res.status(404).json({ error: '草稿不存在' });
+  }
   const maxMB = Math.max(1, parseInt(getSetting('max_attachment_mb', '25')) || 25);
   const maxBytes = maxMB * 1024 * 1024;
-  if (buf.length > maxBytes) return res.status(413).json({ error: `附件超过大小上限（${maxMB}MB）` });
-  if (draftId) {
-    const d = q.get('SELECT id FROM messages WHERE id = ? AND user_id = ?', draftId, req.user.id);
-    if (!d) return res.status(404).json({ error: '草稿不存在' });
+  const a = { filename, contentType: /^[\w.+-]+\/[\w.+-]+$/.test(contentType) ? contentType : 'application/octet-stream' };
+  let temp, reserved;
+  try {
+    if (!binary) a.content = Buffer.from(String(data), 'base64');
+    const size = binary ? Number(req.get('content-length')) : a.content.length;
+    if (!Number.isSafeInteger(size) || size < 0) return res.status(411).json({ error: '需要附件大小' });
+    if (size > maxBytes) return res.status(413).json({ error: `附件超过大小上限（${maxMB} MiB）` });
+    if (!reserveUpload(req.user.id, size)) return res.status(413).json({ error: '邮箱剩余空间不足，请清理草稿或联系管理员提高邮箱配额' });
+    reserved = size;
+    if (binary) {
+      const dir = path.join(config.filesDir, String(req.user.id));
+      await fs.promises.mkdir(dir, { recursive: true });
+      temp = path.join(dir, randomUUID());
+      req.setTimeout(120000, () => req.destroy());
+      await pipeline(req, fs.createWriteStream(temp, { flags: 'wx', mode: 0o600 }));
+      req.setTimeout(0);
+      Object.assign(a, { path: temp, size });
+    }
+    const saved = await persistAttachment(req.user.id, a);
+    const info = q.run(
+      'INSERT INTO attachments(message_id, user_id, filename, content_type, size, path, content_id, is_inline, created_at) VALUES(?,?,?,?,?,?,?,?,?)',
+      draftId ? Number(draftId) : draftMessageId(req.user.id), req.user.id,
+      saved.filename, saved.contentType, saved.size, saved.path, saved.contentId, 0, now()
+    );
+    if (saved.path === temp) temp = null;
+    res.json({ id: info.lastInsertRowid, filename: saved.filename, size: saved.size });
+  } catch {
+    res.status(502).json({ error: '附件存储失败，请检查空间或远程存储配置' });
+  } finally {
+    if (reserved !== undefined) {
+      const left = (pendingBytes.get(req.user.id) || 0) - reserved;
+      if (left) pendingBytes.set(req.user.id, left);
+      else pendingBytes.delete(req.user.id);
+    }
+    if (temp) await fs.promises.unlink(temp).catch(() => {});
   }
-  const saved = saveAttachmentBuffer(req.user.id, filename, contentType, buf);
-  const attId = q.get('SELECT last_insert_rowid() AS id').id;
-  q.run(
-    'INSERT INTO attachments(message_id, user_id, filename, content_type, size, path, content_id, is_inline, created_at) VALUES(?,?,?,?,?,?,?,?,?)',
-    draftId ? parseInt(draftId) : draftMessageId(req.user.id), req.user.id,
-    saved.filename, saved.contentType, saved.size, saved.path, saved.contentId, saved.isInline ? 1 : 0, now()
-  );
-  const newId = q.get('SELECT last_insert_rowid() AS id').id;
-  res.json({ id: newId, filename: saved.filename, size: saved.size });
 });
 
 // 无草稿时上传的附件挂到一个隐藏草稿上
@@ -213,22 +262,23 @@ function draftMessageId(userId) {
   return q.get('SELECT last_insert_rowid() AS id').id;
 }
 
-router.get('/attachments/:id/download', requireAuth(), (req, res) => {
-  const a = q.get('SELECT * FROM attachments WHERE id = ? AND user_id = ?', req.params.id, req.user.id);
-  if (!a || !fs.existsSync(a.path)) return res.status(404).json({ error: '附件不存在' });
-  res.setHeader('Content-Type', a.content_type);
-  res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(a.filename)}`);
-  fs.createReadStream(a.path).pipe(res);
-});
-
-router.get('/attachments/:id/inline', requireAuth(), (req, res) => {
-  const a = q.get('SELECT * FROM attachments WHERE id = ? AND user_id = ?', req.params.id, req.user.id);
-  if (!a || !fs.existsSync(a.path)) return res.status(404).json({ error: '附件不存在' });
-  res.setHeader('Content-Type', a.content_type);
-  res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(a.filename)}`);
-  res.setHeader('Cache-Control', 'private, max-age=86400');
-  fs.createReadStream(a.path).pipe(res);
-});
+for (const mode of ['download', 'inline']) {
+  router.get('/attachments/:id/' + mode, requireAuth(), async (req, res) => {
+    const a = q.get('SELECT * FROM attachments WHERE id = ? AND user_id = ?', req.params.id, req.user.id);
+    if (!a) return res.status(404).json({ error: '附件不存在' });
+    const inline = mode === 'inline' && /^image\/(png|gif|jpe?g|webp|avif)$/i.test(a.content_type);
+    try {
+      const stream = await attachmentStream(a.path);
+      res.setHeader('Content-Type', inline ? a.content_type : 'application/octet-stream');
+      res.setHeader('Content-Disposition', `${inline ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(a.filename)}`);
+      res.setHeader('Content-Length', a.size);
+      res.setHeader('Cache-Control', 'private, no-store');
+      await pipeline(stream, res);
+    } catch {
+      if (!res.headersSent && !res.destroyed) res.status(502).json({ error: '附件读取失败' });
+    }
+  });
+}
 
 router.delete('/attachments/:id', requireAuth(), (req, res) => {
   q.run('DELETE FROM attachments WHERE id = ? AND user_id = ?', req.params.id, req.user.id);
@@ -240,6 +290,11 @@ router.post('/send', requireAuth(), async (req, res) => {
   const b = req.body || {};
   try {
     const draftId = b.draftId ? parseInt(b.draftId) : null;
+    for (const id of [b.draftId, b.attachmentDraftId].filter(Boolean)) {
+      if (!Number.isSafeInteger(Number(id)) || !q.get('SELECT id FROM messages WHERE id = ? AND user_id = ? AND is_draft = 1', Number(id), req.user.id)) {
+        return res.status(404).json({ error: '草稿不存在' });
+      }
+    }
 
     // 定时发送：更新草稿的 scheduled_at，由调度器到点发出
     if (b.scheduledAt) {
@@ -276,12 +331,12 @@ router.post('/send', requireAuth(), async (req, res) => {
     if (sourceId) {
       attachments = q.all('SELECT * FROM attachments WHERE message_id = ?', sourceId)
         .filter(a => a.user_id === req.user.id)
-        .map(a => ({ filename: a.filename, path: a.path, contentType: a.content_type, cid: a.content_id || undefined }));
+        .map(a => ({ filename: a.filename, path: a.path, size: a.size, contentType: a.content_type, cid: a.content_id || undefined }));
     }
     const result = await sendMessage(req.user, {
       to: b.to, cc: b.cc, bcc: b.bcc, subject: b.subject,
       html: b.html, text: b.text, inReplyTo: b.inReplyTo, references: b.references,
-    }, attachments, draftId);
+    }, attachments, sourceId);
     res.json(result);
   } catch (err) {
     res.status(400).json({ error: err.message });

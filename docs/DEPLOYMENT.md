@@ -141,7 +141,7 @@ server {
         proxy_pass http://127.0.0.1:3000;
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        client_max_body_size 30m;   # 附件上传
+        client_max_body_size 30m;   # 按后台的网页单个附件上限调整。SMTP 收信独立配置
     }
 }
 ```

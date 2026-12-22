@@ -194,7 +194,7 @@ sudo ufw enable
           proxy_set_header Host $host;
           proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
           proxy_set_header X-Forwarded-Proto $scheme;
-          client_max_body_size 30m;   # 附件上传
+          client_max_body_size 30m;   # 按后台网页附件上限调整，超大文件还需调整代理超时
       }
   }
   ```
@@ -233,6 +233,8 @@ docker inspect -f '{{json .State.Health}}' openmail | head -c 600
 
 ## 9. 升级
 
+如需从管理员后台一键更新，在 Compose 宿主机项目目录使用有 Docker 权限的部署账号常驻运行 `node scripts/docker-update.mjs`。该进程通过 `./data` 交换更新状态和版本请求，请确保它有读写权限。源码构建需要 Git 的 `main` 分支和可信的 `origin`，预构建镜像需要 Compose 和 Buildx。后台每 6 小时检测一次，点击更新后先备份数据库，再构建或拉取并重建服务。请勿将 Docker 套接字挂载到应用容器中。
+
 | 部署方式 | 升级命令 | 说明 |
 | --- | --- | --- |
 | 源码构建（方式 A） | `git pull && docker compose up -d --build` | 会重新构建镜像；升级前建议备份 `./data` `./files` |
@@ -245,7 +247,7 @@ docker inspect -f '{{json .State.Health}}' openmail | head -c 600
 
 ## 10. 备份与恢复
 
-必须备份：`./data`（数据库 + `secret.key` + 自动生成的证书 + 管理员凭据）与 `./files`（附件）。
+请备份 `./data`（数据库、密钥、证书与管理员凭据）、`./files`（本地附件和大邮件原文）及远程附件。显式配置了 `OM_SECRET` 时还需单独保管密钥。
 
 ```bash
 # 最稳妥：短暂停机后冷备份

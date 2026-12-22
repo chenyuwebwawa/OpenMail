@@ -14,9 +14,11 @@ if errorlevel 1 (
   exit /b 1
 )
 
-if not exist "node_modules" (
-  echo [1/2] 首次运行，安装依赖…
-  call npm install --no-audit --no-fund
+node -e "for(const name of Object.keys(require('./package.json').dependencies)) require.resolve(name)" >nul 2>nul
+if errorlevel 1 (
+  echo [1/2] 安装缺少的依赖…
+  call npm ci --no-audit --no-fund
+  if errorlevel 1 exit /b 1
 )
 
 echo [2/2] 启动 OpenMail…

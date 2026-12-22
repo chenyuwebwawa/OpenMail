@@ -11,7 +11,7 @@
   <img src="docs/screenshots/admin-dns.png" width="49%" alt="DNS 配置助手" />
 </p>
 
-[English Documentation](README.md)
+[English Documentation](README.md) · [OpenMail 1.1.0 更新公告](CHANGELOG.md)
 
 ---
 
@@ -39,7 +39,7 @@
 | 邮件分类 | 系统文件夹 + 自定义文件夹；星标；未读过滤；**邮件可拖拽到文件夹** |
 | 会话线程 | 按 `References` / `In-Reply-To` / 规范化主题聚合对话 |
 | 归档清理 | 一键归档已读邮件；清空垃圾箱 / 垃圾邮件 |
-| **AI 助手** | 自配任意 **OpenAI 兼容接口**（接口地址 + 模型 + API Key，AES 加密存于服务端）：**帮写邮件**（语气可选）、一键**翻译邮件**（12 种目标语言）、**AI 分析邮件**（摘要 / 要点 / 待办 / 回复建议） |
+| **AI 助手** | 配置 OpenAI 兼容接口后，读信页可一键翻译（13 种目标语言）、分析或起草回复。写信页可直接代写、翻译和撤销 |
 | **邮件模板** | 常用邮件存为模板；**导入 HTML 模板**（文件或粘贴）或 **AI 生成模板**；写信时一键插入 |
 
 ### 通讯录
@@ -62,7 +62,7 @@
 
 ### 反垃圾与邮件认证
 - 入站邮件自动进行 **SPF / DKIM / DMARC** 认证（`mailauth`）
-- 规则式**垃圾评分**（认证失败、关键词、HELO 检查等）→ 自动进垃圾文件夹，支持 SMTP 阶段直接拒收
+- 高分邮件自动归入垃圾邮件并折叠。用户可在设置里调整过滤强度、信任或屏蔽地址与域名。标为垃圾邮件或恢复时同步更新个人发件人规则。管理员全局黑名单优先
 - 外发邮件自动用各域名密钥做 **DKIM 签名**
 - 用户级 + 全局发件人黑名单
 - 全部 SMTP 端口按 IP 限流
@@ -104,7 +104,7 @@ git clone https://github.com/chenyuwebwawa/OpenMail.git /opt/openmail && cd /opt
 bash install.sh --domain example.com --standard-ports --dir /opt/openmail
 ```
 
-**以后更新** —— 服务器上一条命令（自动备份数据、快照运行文件、拉取最新代码、装依赖、重启）：
+**后续更新**可在管理员后台的「程序更新」中一键执行。Git + systemd 部署也可用命令行。
 
 ```bash
 cd /opt/openmail && bash scripts/update.sh      # 加 --check 只查看新版本
@@ -124,7 +124,7 @@ cp .env.example .env                # 设置域名 / 对外地址 / 中继 / TLS
 docker compose up -d --build
 ```
 
-`docker-compose.yml` 会通过 `${VAR:-默认值}` 读取 `.env` 中的全部 `OM_*` 配置（不再硬编码）；数据库、自动生成的 `secret.key` 与 `admin-credentials.txt` 持久化在 `./data`，附件在 `./files`。管理员初始密码会在首次启动时打印，同时写入 `data/admin-credentials.txt`。
+`docker-compose.yml` 从 `.env` 读取部署配置。数据库、自动生成的 `secret.key` 与管理员初始凭据 `admin-credentials.txt` 保存在 `./data`。本地附件和大邮件原文保存在 `./files`。
 
 **方式 B —— 预构建镜像（由 GitHub Actions 自动发布到 GHCR 与 Docker Hub）：**
 
@@ -177,7 +177,7 @@ npm install
 npm start
 ```
 
-首次启动会自动创建管理员并打印凭据（同时写入 `data/admin-credentials.txt`）。Windows 用户可直接双击 `start-windows.bat`。
+首次启动会自动创建管理员并将凭据写入 `data/admin-credentials.txt`。Windows 用户可直接双击 `start-windows.bat`。
 
 ### 4. 面板安装（宝塔 / 1Panel）
 
@@ -217,7 +217,19 @@ npm run langpacks                               # 查看状态
 
 或在管理后台网页一键安装（设置 → 语言 → 安装），或手动把 `langpacks/<代码>.json` 复制到 `public/locales/`。缺失词条自动回退英文；自制语言包方法见 [langpacks/README.md](langpacks/README.md)。
 
+## 管理员后台
+
+首次部署此版本前请备份数据库、`files/` 和密钥。源码部署在项目目录执行 `npm ci --omit=dev` 并重启服务，Docker 源码部署执行 `docker compose up -d --build`。首次启动会自动补齐数据库字段。
+
+- **系统设置**可分别调整 SMTP 整封邮件和网页单个附件上限，范围为 1–51200 MiB（50 GiB），默认各 25 MiB。保存后立即生效。SMTP 留空恢复 `OM_SMTP_MAX_SIZE`（字节）。新用户默认容量为 1024 MiB，已有账号请在「用户管理」调整。
+- **排查退信**时请看整封邮件编码后的大小。10 MiB 附件通常占约 13.7 MiB，还需加上正文和邮件头。本站 SMTP 的 552 表示整封超限，452 表示收件箱配额不足。还需核对发件服务和中间网关的限制。网页大文件上传另需调整反向代理请求体大小与超时。大邮件原文会落盘，解析时还需临时空间，超过 8 MiB 的邮件只提取最多 2 MiB 的 MIME 正文供预览，原文保留。
+- **附件存储**支持本地、阿里云 OSS、S3 兼容服务、FTP 和显式 FTPS。对象存储填写服务 Endpoint、私有 Bucket 和访问密钥，FTP 填写主机、端口、账号、密码和登录目录下的子目录。推荐 HTTPS 或 FTPS。先点「测试读写」验证写入、读取、删除，再保存。切换后仅新附件使用新位置，旧附件继续依赖原有存储和加密配置。最后一份引用永久删除一小时后进入清理流程。请同时备份远程文件及 `OM_SECRET` 或 `data/secret.key`。密钥丢失会导致旧配置无法解密。
+- **程序更新**默认启动后及每 6 小时检测一次，管理员点击后才安装。源码部署需有可写的 `main` 工作区、可信的 `origin/main` 和可用的 Git、npm。更新只接受快进合并，遇到未提交的源码修改或涉及运行数据的变更会停止。更新前会在 `data/backups/` 创建 SQLite 快照，重启会短暂中断服务。`OM_UPDATE_CHECK=false` 可关闭源码定时检查。自定义进程管理器如会自动重启服务，可设 `OM_UPDATE_SUPERVISED=true`。
+- **Docker Compose** 用户需在宿主机项目目录用部署账号常驻运行 `node scripts/docker-update.mjs`，并可读写共享的 `./data`。本地构建模式跟踪 Git，使用 `OPENMAIL_IMAGE` 时检查镜像摘要，需要 Docker Compose 和 Buildx。容器无需挂载 Docker 套接字。
+
 ## AI 助手（OpenAI 兼容）
+
+点击 AI 操作后，相关正文或写作要求会提交给账号配置的模型服务。代写会保留签名和引用，生成的邮件由用户检查并手动发送。翻译目标语言按账号保存在当前浏览器中。
 
 AI 功能（帮写邮件、翻译、分析、生成 HTML 模板）由**服务端代理调用**，支持**任意 OpenAI 兼容的 `POST {base}/chat/completions` 接口**。在 **设置 → AI 助手** 中按用户配置：选择服务商预设（OpenAI / DeepSeek / Moonshot / 智谱 GLM / Ollama / 自定义），填写接口地址、模型与 API Key，点 **测试连接** 即可。Key 使用 AES-256-GCM 加密存入 SQLite，接口永不返回明文。
 
@@ -333,6 +345,7 @@ openmail/
 ```bash
 npm test            # 对运行中的服务执行 119 项离线端到端测试（内置 mock AI，无需外网）
 npm run test:secret # 验证自动生成的 OM_SECRET 在重启后保持不变
+npm run test:mail   # 使用临时数据库、本地协议服务和 Git 仓库验证收信、存储及更新
 npm run dev         # node --watch 自动重启
 ```
 

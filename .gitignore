@@ -1,4 +1,12 @@
-node_modules/.cache
+node_modules/
+data/
+files/
+.env
+.openmail-stage-*/
+.openmail-backups/
+public/locales/*.json
+!public/locales/en.json
+!public/locales/zh.json
 *.log
 .DS_Store
 Thumbs.db
