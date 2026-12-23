@@ -4,52 +4,93 @@ import { t } from '../i18n.js';
 
 let section = 'dashboard';
 
+const ADMIN_SECTIONS = [
+  { id: 'dashboard', icon: 'chart', label: 'admin.dash' },
+  { id: 'users', icon: 'users', label: 'admin.users' },
+  { id: 'domains', icon: 'globe', label: 'admin.domains' },
+  { id: 'aliases', icon: 'at', label: 'admin.aliases' },
+  { id: 'queue', icon: 'queue', label: 'admin.queue' },
+  { id: 'blacklist', icon: 'ban', label: 'admin.blacklist' },
+  { id: 'audit', icon: 'history', label: 'admin.audit' },
+  { id: 'storage', icon: 'database', label: 'storage.title' },
+  { id: 'update', icon: 'refresh', label: 'update.title', dot: true },
+  { id: 'sys', icon: 'sliders', label: 'admin.sys' },
+];
+
 export async function render(main) {
   section = 'dashboard';
   main.innerHTML = `
-    <div class="page">
-      <div class="page-head">
-        <div><h2>${t('admin.title')}</h2><div class="sub">${t('admin.sub')}</div></div>
-        <button class="btn" id="adm-refresh">${icon('refresh')} ${t('admin.refresh')}</button>
-      </div>
-      <div class="settings-grid">
-        <div class="settings-nav" style="width:170px">
-          <button data-s="dashboard">${t('admin.dash')}</button>
-          <button data-s="users">${t('admin.users')}</button>
-          <button data-s="domains">${t('admin.domains')}</button>
-          <button data-s="aliases">${t('admin.aliases')}</button>
-          <button data-s="queue">${t('admin.queue')}</button>
-          <button data-s="blacklist">${t('admin.blacklist')}</button>
-          <button data-s="audit">${t('admin.audit')}</button>
-          <button data-s="storage">${t('storage.title')}</button>
-          <button data-s="update">${t('update.title')}<span id="update-dot"></span></button>
-          <button data-s="sys">${t('admin.sys')}</button>
+    <div class="page admin-page">
+      <div class="page-head admin-head">
+        <div>
+          <h2>${t('admin.title')}</h2>
+          <div class="sub">${t('admin.sub')}</div>
         </div>
-        <div id="adm-body" style="flex:1;min-width:0"></div>
+        <div class="admin-head-actions">
+          <button class="btn btn-sm admin-menu-trigger" id="adm-menu-btn" type="button">${icon('sliders')} <span id="adm-cur-label">${t('admin.dash')}</span> ${icon('chevronDown')}</button>
+          <button class="btn btn-sm" id="adm-refresh" type="button">${icon('refresh')} <span>${t('admin.refresh')}</span></button>
+        </div>
+      </div>
+      <div class="settings-grid admin-grid">
+        <div class="settings-nav admin-nav" id="adm-nav">
+          ${ADMIN_SECTIONS.map(s => `
+            <button type="button" data-s="${s.id}" class="${s.id === section ? 'active' : ''}">
+              ${icon(s.icon)}<span>${t(s.label)}</span>${s.dot ? '<span id="update-dot" class="adm-dot"></span>' : ''}
+            </button>`).join('')}
+        </div>
+        <div id="adm-body" style="flex:1;min-width:0;width:100%"></div>
       </div>
     </div>`;
-  main.querySelectorAll('[data-s]').forEach(b => b.addEventListener('click', () => {
-    section = b.dataset.s;
-    main.querySelectorAll('[data-s]').forEach(x => x.classList.toggle('active', x.dataset.s === section));
-    renderSection();
-  }));
-  main.querySelector('#adm-refresh').addEventListener('click', renderSection);
-  renderSection();
+
+  const switchSection = (next) => {
+    section = next;
+    main.querySelectorAll('#adm-nav [data-s]').forEach(x => {
+      const active = x.dataset.s === section;
+      x.classList.toggle('active', active);
+      if (active) x.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' });
+    });
+    const def = ADMIN_SECTIONS.find(s => s.id === section);
+    const lbl = main.querySelector('#adm-cur-label');
+    if (lbl && def) lbl.textContent = t(def.label);
+    renderSection(switchSection);
+  };
+
+  main.querySelectorAll('#adm-nav [data-s]').forEach(b => b.addEventListener('click', () => switchSection(b.dataset.s)));
+  main.querySelector('#adm-refresh').addEventListener('click', () => renderSection(switchSection));
+  main.querySelector('#adm-menu-btn')?.addEventListener('click', () => {
+    const m = modal({
+      title: t('admin.switch_module'),
+      body: `<div class="adm-sheet-grid">
+        ${ADMIN_SECTIONS.map(s => `
+          <button type="button" class="adm-sheet-item ${s.id === section ? 'active' : ''}" data-pick-sec="${s.id}">
+            <span class="asi-ic">${icon(s.icon)}</span>
+            <span class="asi-lbl">${t(s.label)}</span>
+          </button>`).join('')}
+      </div>`,
+      footer: `<button class="btn" data-close>${t('dom.close')}</button>`,
+    });
+    m.el.querySelectorAll('[data-pick-sec]').forEach(b => b.addEventListener('click', () => {
+      m.close();
+      switchSection(b.dataset.pickSec);
+    }));
+  });
+
+  renderSection(switchSection);
   API.get('/admin/update').then(info => {
     const dot = main.querySelector('#update-dot');
     if (dot && info.available) dot.textContent = ' ●';
   }).catch(() => {});
 }
 
-function renderSection() {
+function renderSection(switchSection) {
   const el = document.getElementById('adm-body');
   el.innerHTML = '<div class="spinner"></div>';
   ({ dashboard: dashView, users: usersView, domains: domainsView, aliases: aliasesView,
-     queue: queueView, blacklist: blView, audit: auditView, storage: storageView, update: updateView, sys: sysView }[section])(el);
+     queue: queueView, blacklist: blView, audit: auditView, storage: storageView, update: updateView, sys: sysView }[section])(el, switchSection);
 }
 
 // ---------- 仪表盘 ----------
-async function dashView(el) {
+async function dashView(el, switchSection) {
   const s = await API.get('/admin/stats');
   const maxVal = Math.max(...s.chart.map(c => Math.max(c.sent, c.received)), 1);
   const W = 660, H = 160, pad = 8;
@@ -68,19 +109,46 @@ async function dashView(el) {
   }).join('');
 
   el.innerHTML = `
-    <div class="stat-grid">
-      <div class="stat-card"><div class="label">${icon('users')} ${t('dash.users')}</div><div class="value">${s.users}</div><div class="hint">${t('dash.users_hint')}</div></div>
-      <div class="stat-card"><div class="label">${icon('globe')} ${t('dash.domains')}</div><div class="value">${s.domains}</div><div class="hint">${t('dash.domains_hint')}</div></div>
+    <div class="stat-grid admin-stat-grid">
+      <div class="stat-card" data-jump="users"><div class="label">${icon('users')} ${t('dash.users')}</div><div class="value">${s.users}</div><div class="hint">${t('dash.users_hint')}</div></div>
+      <div class="stat-card" data-jump="domains"><div class="label">${icon('globe')} ${t('dash.domains')}</div><div class="value">${s.domains}</div><div class="hint">${t('dash.domains_hint')}</div></div>
       <div class="stat-card"><div class="label">${icon('mail')} ${t('dash.messages')}</div><div class="value">${s.messages}</div><div class="hint">${t('dash.messages_hint')}</div></div>
-      <div class="stat-card"><div class="label">${icon('archive')} ${t('dash.storage')}</div><div class="value">${fmtBytes(s.storage)}</div><div class="hint">${t('dash.storage_hint')}</div></div>
-      <div class="stat-card"><div class="label">${icon('send')} ${t('dash.sent_today')}</div><div class="value">${s.sentToday}</div><div class="hint">${t('dash.queue_stat', { q: s.queue, f: s.failed })}</div></div>
+      <div class="stat-card" data-jump="storage"><div class="label">${icon('archive')} ${t('dash.storage')}</div><div class="value">${fmtBytes(s.storage)}</div><div class="hint">${t('dash.storage_hint')}</div></div>
+      <div class="stat-card" data-jump="queue"><div class="label">${icon('send')} ${t('dash.sent_today')}</div><div class="value">${s.sentToday}</div><div class="hint">${t('dash.queue_stat', { q: s.queue, f: s.failed })}</div></div>
       <div class="stat-card"><div class="label">${icon('inbox')} ${t('dash.recv_today')}</div><div class="value">${s.receivedToday}</div><div class="hint">${t('dash.spam_total', { n: s.spam })}</div></div>
     </div>
+
+    <div class="adm-mobile-hub">
+      <div class="amh-title">${t('admin.quick_nav')}</div>
+      <div class="adm-quick-grid">
+        <button type="button" class="aq-card" data-jump="users"><span class="aq-ic">${icon('users')}</span><b>${t('admin.users')}</b><span class="aq-meta">${s.users}</span></button>
+        <button type="button" class="aq-card" data-jump="domains"><span class="aq-ic">${icon('globe')}</span><b>${t('admin.domains')}</b><span class="aq-meta">${s.domains}</span></button>
+        <button type="button" class="aq-card" data-jump="queue"><span class="aq-ic">${icon('queue')}</span><b>${t('admin.queue')}</b><span class="aq-meta ${s.failed ? 'danger' : ''}">${s.queue}${s.failed ? ` / ${s.failed}!` : ''}</span></button>
+        <button type="button" class="aq-card" data-jump="storage"><span class="aq-ic">${icon('database')}</span><b>${t('storage.title')}</b><span class="aq-meta">${fmtBytes(s.storage)}</span></button>
+        <button type="button" class="aq-card" data-jump="aliases"><span class="aq-ic">${icon('at')}</span><b>${t('admin.aliases')}</b></button>
+        <button type="button" class="aq-card" data-jump="blacklist"><span class="aq-ic">${icon('ban')}</span><b>${t('admin.blacklist')}</b></button>
+        <button type="button" class="aq-card" data-jump="audit"><span class="aq-ic">${icon('history')}</span><b>${t('admin.audit')}</b></button>
+        <button type="button" class="aq-card" data-jump="sys"><span class="aq-ic">${icon('sliders')}</span><b>${t('admin.sys')}</b></button>
+      </div>
+    </div>
+
     <div class="card">
-      <div class="card-head"><h3>${t('dash.chart')}</h3><span style="font-size:11.5px;color:var(--text-3)">${t('dash.uptime', { h: Math.floor(s.uptimeSec / 3600), v: esc(s.nodeVersion), m: s.memMB })}</span></div>
-      <div class="legend"><span><i style="background:#4f6ef7"></i>${t('dash.sent')}</span><span><i style="background:#2fb487"></i>${t('dash.received')}</span></div>
+      <div class="card-head adm-chart-head">
+        <h3>${t('dash.chart')}</h3>
+        <div class="adm-runtime-pills">
+          <span class="badge">${t('dash.uptime', { h: Math.floor(s.uptimeSec / 3600), v: esc(s.nodeVersion), m: s.memMB })}</span>
+        </div>
+      </div>
+      <div class="legend" style="padding-top:12px"><span><i style="background:#4f6ef7"></i>${t('dash.sent')}</span><span><i style="background:#2fb487"></i>${t('dash.received')}</span></div>
       <div class="chart-box"><svg viewBox="0 0 ${W} ${H}" style="width:100%;display:block">${bars}</svg></div>
     </div>`;
+
+  if (switchSection) {
+    el.querySelectorAll('[data-jump]').forEach(node => {
+      node.style.cursor = 'pointer';
+      node.addEventListener('click', () => switchSection(node.dataset.jump));
+    });
+  }
 }
 
 // ---------- 用户管理 ----------
@@ -91,22 +159,22 @@ async function usersView(el) {
       <h3>${t('users.count', { n: r.users.length })}</h3>
       <button class="btn btn-primary btn-sm" id="u-new">${icon('plus')} ${t('users.new')}</button>
     </div>
-    <div class="table-wrap"><table class="table">
+    <div class="table-wrap"><table class="table adm-table">
       <thead><tr><th>${t('users.usercol')}</th><th>${t('users.role')}</th><th>${t('users.status')}</th><th>${t('users.mailcol')}</th><th>${t('users.storagecol')}</th><th>2FA</th><th>${t('users.lastlogin')}</th><th></th></tr></thead>
       <tbody>${r.users.map(u => {
         const pct = Math.min(100, (u.used_bytes / Math.max(u.quota_bytes, 1)) * 100);
         return `<tr>
-          <td><div style="display:flex;gap:9px;align-items:center">${avatarHtml(u.display_name || u.address, 'avatar-sm')}
-            <div><div style="font-weight:600">${esc(u.display_name || u.address.split('@')[0])}</div>
-            <div style="font-size:11.5px;color:var(--text-3)">${esc(u.address)}</div></div></div></td>
-          <td><span class="badge ${u.role === 'admin' ? 'badge-blue' : u.role === 'temp' ? 'badge-amber' : ''}">${u.role}</span></td>
-          <td><span class="badge ${u.status === 'active' ? 'badge-green' : 'badge-red'}">${u.status === 'active' ? t('users.active') : t('users.banned')}</span></td>
-          <td>${u.message_count}</td>
-          <td><div style="min-width:110px">${fmtBytes(u.used_bytes)} / ${fmtBytes(u.quota_bytes)}
+          <td class="m-primary"><div style="display:flex;gap:9px;align-items:center">${avatarHtml(u.display_name || u.address, 'avatar-sm')}
+            <div style="min-width:0"><div style="font-weight:600">${esc(u.display_name || u.address.split('@')[0])}</div>
+            <div style="font-size:11.5px;color:var(--text-3);word-break:break-all">${esc(u.address)}</div></div></div></td>
+          <td data-label="${esc(t('users.role'))}"><span class="badge ${u.role === 'admin' ? 'badge-blue' : u.role === 'temp' ? 'badge-amber' : ''}">${u.role}</span></td>
+          <td data-label="${esc(t('users.status'))}"><span class="badge ${u.status === 'active' ? 'badge-green' : 'badge-red'}">${u.status === 'active' ? t('users.active') : t('users.banned')}</span></td>
+          <td data-label="${esc(t('users.mailcol'))}">${u.message_count}</td>
+          <td data-label="${esc(t('users.storagecol'))}"><div style="min-width:110px;width:100%">${fmtBytes(u.used_bytes)} / ${fmtBytes(u.quota_bytes)}
             <div style="height:4px;background:var(--border);border-radius:3px;margin-top:4px"><div style="width:${pct}%;height:100%;border-radius:3px;background:${pct > 85 ? 'var(--danger)' : 'var(--primary)'}"></div></div></div></td>
-          <td>${u.totp_enabled ? '<span class="badge badge-green">ON</span>' : '<span class="badge">OFF</span>'}</td>
-          <td style="font-size:12px">${u.last_login_at ? fmtFull(u.last_login_at) : '-'}</td>
-          <td style="white-space:nowrap">
+          <td data-label="2FA">${u.totp_enabled ? '<span class="badge badge-green">ON</span>' : '<span class="badge">OFF</span>'}</td>
+          <td data-label="${esc(t('users.lastlogin'))}" style="font-size:12px">${u.last_login_at ? fmtFull(u.last_login_at) : '-'}</td>
+          <td class="m-actions" style="white-space:nowrap">
             <button class="btn btn-sm" data-edit='${esc(JSON.stringify({ id: u.id, display_name: u.display_name, role: u.role, quota: Math.round(u.quota_bytes / 1048576) }))}'>${t('users.edit')}</button>
             ${u.status === 'active'
               ? `<button class="btn btn-sm" data-ban="${u.id}">${t('users.ban')}</button>`
@@ -210,15 +278,15 @@ async function domainsView(el) {
       <h3>${t('dom.count', { n: r.domains.length })}</h3>
       <button class="btn btn-primary btn-sm" id="d-new">${icon('plus')} ${t('dom.add')}</button>
     </div>
-    <div class="table-wrap"><table class="table">
+    <div class="table-wrap"><table class="table adm-table">
       <thead><tr><th>${t('dom.name')}</th><th>${t('dom.dkim_sel')}</th><th>${t('dom.catchall')}</th><th>${t('dom.created_at')}</th><th></th></tr></thead>
       <tbody>${r.domains.map(d => `
         <tr>
-          <td><b>${esc(d.name)}</b>${d.is_primary ? ` <span class="badge badge-blue">${t('dom.primary')}</span>` : ''}</td>
-          <td><code>${esc(d.dkim_selector)}._domainkey</code></td>
-          <td>${d.catch_all_mailbox ? `<span class="badge badge-amber">${esc(d.catch_all_mailbox)}</span>` : `<span class="badge">${t('dom.unset')}</span>`}</td>
-          <td style="font-size:12px">${fmtFull(d.created_at)}</td>
-          <td style="white-space:nowrap">
+          <td class="m-primary"><b>${esc(d.name)}</b>${d.is_primary ? ` <span class="badge badge-blue">${t('dom.primary')}</span>` : ''}</td>
+          <td data-label="${esc(t('dom.dkim_sel'))}"><code>${esc(d.dkim_selector)}._domainkey</code></td>
+          <td data-label="${esc(t('dom.catchall'))}">${d.catch_all_mailbox ? `<span class="badge badge-amber">${esc(d.catch_all_mailbox)}</span>` : `<span class="badge">${t('dom.unset')}</span>`}</td>
+          <td data-label="${esc(t('dom.created_at'))}" style="font-size:12px">${fmtFull(d.created_at)}</td>
+          <td class="m-actions" style="white-space:nowrap">
             <button class="btn btn-sm" data-dns="${d.id}">${t('dom.dns_btn')}</button>
             <button class="btn btn-sm" data-catch="${d.id}" data-cur="${esc(d.catch_all_mailbox || '')}">${t('dom.catchall')}</button>
             <button class="btn btn-sm btn-ghost" data-del="${d.id}">${icon('trash')}</button>
@@ -262,14 +330,14 @@ async function domainsView(el) {
         dnsModal.el.querySelector('.modal-head h3').textContent = `${t('dom.dns_title')} — ${r.domain}`;
         box.innerHTML = `
           <p style="font-size:12.5px;color:var(--text-2);margin-bottom:12px">${t('dom.dns_lead')}</p>
-          <div class="table-wrap"><table class="table dns-table">
+          <div class="table-wrap"><table class="table dns-table adm-table">
             <thead><tr><th>${t('dom.type')}</th><th>${t('dom.host')}</th><th>${t('dom.value')}</th><th>${t('dom.note')}</th></tr></thead>
             <tbody>${r.records.map(rec => `
-              <tr><td><b>${esc(rec.type)}</b></td>
-              <td style="max-width:190px;word-break:break-all">${esc(rec.name)}</td>
-              <td style="max-width:330px"><code>${esc(rec.value.slice(0, 120))}${rec.value.length > 120 ? '…' : ''}</code>
+              <tr><td class="m-primary"><b>${esc(rec.type)}</b></td>
+              <td data-label="${esc(t('dom.host'))}" style="max-width:190px;word-break:break-all">${esc(rec.name)}</td>
+              <td data-label="${esc(t('dom.value'))}" style="max-width:330px"><code>${esc(rec.value.slice(0, 120))}${rec.value.length > 120 ? '…' : ''}</code>
                 <button class="copy-btn" data-copy="${esc(rec.value)}" title="${t('dom.copy')}">${icon('copy')}</button></td>
-              <td style="color:var(--text-2);font-size:12px">${esc(rec.note)}</td></tr>`).join('')}</tbody>
+              <td data-label="${esc(t('dom.note'))}" style="color:var(--text-2);font-size:12px">${esc(rec.note)}</td></tr>`).join('')}</tbody>
           </table></div>
           <p style="font-size:12px;color:var(--text-3);margin-top:12px">${t('dom.dns_tip')}</p>`;
         box.querySelectorAll('[data-copy]').forEach(c => c.addEventListener('click', () => {
@@ -284,14 +352,14 @@ async function domainsView(el) {
         ${r.ok
           ? `<div class="junk-warn" style="background:rgba(47,158,110,.12);color:var(--success)">${icon('check')} ${t('dom.check_allok')}</div>`
           : `<div class="junk-warn" style="cursor:pointer" id="dns-fail-alert">${icon('alert')} <b>${t('dom.check_missing', { n: fails.length })}</b> — ${t('dom.check_click')}</div>`}
-        <div class="table-wrap"><table class="table">
+        <div class="table-wrap"><table class="table adm-table">
           <thead><tr><th>${t('dom.check_item')}</th><th>${t('dom.check_expect')}</th><th>${t('dom.check_found')}</th><th>${t('filters.status')}</th></tr></thead>
           <tbody>${r.results.map(x => `
             <tr>
-              <td><b>${esc(x.name)}</b>${x.note ? `<div style="font-size:11px;color:var(--text-3);margin-top:3px">${esc(x.note)}</div>` : ''}</td>
-              <td style="max-width:170px;word-break:break-all;font-size:12px">${esc(x.expected)}</td>
-              <td style="max-width:230px;word-break:break-all;font-size:12px">${esc(x.found || '—')}</td>
-              <td><span class="badge ${x.ok ? 'badge-green' : 'badge-red'}">${x.ok ? t('dom.check_okrec') : t('dom.check_missingrec')}</span></td>
+              <td class="m-primary"><b>${esc(x.name)}</b>${x.note ? `<div style="font-size:11px;color:var(--text-3);margin-top:3px">${esc(x.note)}</div>` : ''}</td>
+              <td data-label="${esc(t('dom.check_expect'))}" style="max-width:170px;word-break:break-all;font-size:12px">${esc(x.expected)}</td>
+              <td data-label="${esc(t('dom.check_found'))}" style="max-width:230px;word-break:break-all;font-size:12px">${esc(x.found || '—')}</td>
+              <td data-label="${esc(t('filters.status'))}"><span class="badge ${x.ok ? 'badge-green' : 'badge-red'}">${x.ok ? t('dom.check_okrec') : t('dom.check_missingrec')}</span></td>
             </tr>`).join('')}</tbody>
         </table></div>
         <p style="font-size:12px;color:var(--text-3);margin-top:10px">${t('dom.check_note')}</p>`;
@@ -368,18 +436,18 @@ async function aliasesView(el) {
       <h3>${t('alias.count', { n: r.aliases.length })}</h3>
       <button class="btn btn-primary btn-sm" id="al-new">${icon('plus')} ${t('alias.new')}</button>
     </div>
-    <div class="table-wrap"><table class="table">
+    <div class="table-wrap"><table class="table adm-table">
       <thead><tr><th>${t('alias.src')}</th><th>${t('alias.dest')}</th><th>${t('filters.status')}</th><th></th></tr></thead>
       <tbody>${r.aliases.length ? r.aliases.map(a => `
         <tr>
-          <td><b>${esc(a.source)}</b></td>
-          <td>${icon('forward')} ${esc(a.destination)}</td>
-          <td><span class="badge ${a.enabled ? 'badge-green' : ''}">${a.enabled ? t('filters.on') : t('filters.off')}</span></td>
-          <td style="white-space:nowrap">
+          <td class="m-primary"><b>${esc(a.source)}</b></td>
+          <td data-label="${esc(t('alias.dest'))}">${icon('forward')} ${esc(a.destination)}</td>
+          <td data-label="${esc(t('filters.status'))}"><span class="badge ${a.enabled ? 'badge-green' : ''}">${a.enabled ? t('filters.on') : t('filters.off')}</span></td>
+          <td class="m-actions" style="white-space:nowrap">
             <button class="btn btn-sm" data-toggle="${a.id}" data-en="${a.enabled}">${a.enabled ? t('filters.disable') : t('filters.enable')}</button>
             <button class="btn btn-sm btn-ghost" data-del="${a.id}">${icon('trash')}</button>
           </td>
-        </tr>`).join('') : `<tr><td colspan="4"><div class="empty-state">${t('alias.none')}</div></td></tr>`}</tbody>
+        </tr>`).join('') : `<tr class="m-empty"><td colspan="4"><div class="empty-state">${t('alias.none')}</div></td></tr>`}</tbody>
     </table></div>
     <div class="card-body" style="border-top:1px solid var(--border);font-size:12px;color:var(--text-3)">${t('alias.hint')}</div></div>`;
 
@@ -416,16 +484,17 @@ async function queueView(el) {
   const r = await API.get('/admin/queue');
   el.innerHTML = `
     <div class="card"><div class="card-head"><h3>${t('queue.title')}</h3></div>
-    <div class="table-wrap"><table class="table">
+    <div class="table-wrap"><table class="table adm-table">
       <thead><tr><th>${t('queue.sender')}</th><th>${t('queue.rcpt')}</th><th>${t('queue.status')}</th><th>${t('queue.attempts')}</th><th>${t('queue.error')}</th><th>${t('queue.next')}</th></tr></thead>
       <tbody>${r.queue.length ? r.queue.map(qi => `
         <tr>
-          <td>${esc(qi.sender)}</td><td>${esc(qi.recipient)}</td>
-          <td><span class="badge ${qi.status === 'sent' ? 'badge-green' : qi.status === 'failed' ? 'badge-red' : 'badge-amber'}">${qi.status}</span></td>
-          <td>${qi.attempts}</td>
-          <td style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:var(--text-3)" title="${esc(qi.last_error)}">${esc(qi.last_error || '-')}</td>
-          <td style="font-size:12px">${qi.status === 'queued' ? fmtFull(qi.next_attempt_at) : '-'}</td>
-        </tr>`).join('') : `<tr><td colspan="6"><div class="empty-state">${t('queue.none')}</div></td></tr>`}</tbody>
+          <td class="m-primary"><b>${esc(qi.sender)}</b><div class="m-sub">→ ${esc(qi.recipient)}</div></td>
+          <td class="m-desk-only">${esc(qi.recipient)}</td>
+          <td data-label="${esc(t('queue.status'))}"><span class="badge ${qi.status === 'sent' ? 'badge-green' : qi.status === 'failed' ? 'badge-red' : 'badge-amber'}">${qi.status}</span></td>
+          <td data-label="${esc(t('queue.attempts'))}">${qi.attempts}</td>
+          <td data-label="${esc(t('queue.error'))}" class="m-wrap-text" style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:var(--text-3)" title="${esc(qi.last_error)}">${esc(qi.last_error || '-')}</td>
+          <td data-label="${esc(t('queue.next'))}" style="font-size:12px">${qi.status === 'queued' ? fmtFull(qi.next_attempt_at) : '-'}</td>
+        </tr>`).join('') : `<tr class="m-empty"><td colspan="6"><div class="empty-state">${t('queue.none')}</div></td></tr>`}</tbody>
     </table></div></div>
     <p style="font-size:12px;color:var(--text-3);margin-top:10px">${t('queue.hint')}</p>`;
 }
@@ -435,16 +504,16 @@ async function blView(el) {
   const r = await API.get('/admin/blacklist');
   el.innerHTML = `
     <div class="card"><div class="card-head"><h3>${t('blacklist.card')}</h3></div><div class="card-body">
-      <div style="display:flex;gap:9px;margin-bottom:14px">
+      <div class="adm-inline-form" style="display:flex;gap:9px;margin-bottom:14px">
         <input class="input" id="gb-input" placeholder="${t('blacklist.ph')}">
         <button class="btn btn-primary" id="gb-add">${t('blacklist.add')}</button>
       </div>
-      <div class="table-wrap"><table class="table">
+      <div class="table-wrap"><table class="table adm-table">
         <thead><tr><th>${t('blacklist.pattern')}</th><th>${t('blacklist.added_at')}</th><th></th></tr></thead>
         <tbody>${r.entries.length ? r.entries.map(e => `
-          <tr><td><code>${esc(e.pattern)}</code></td><td style="font-size:12px">${fmtFull(e.created_at)}</td>
-          <td><button class="btn btn-sm btn-ghost" data-del="${e.id}">${icon('trash')}</button></td></tr>`).join('')
-        : `<tr><td colspan="3" style="color:var(--text-3)">${t('blacklist.empty')}</td></tr>`}</tbody>
+          <tr><td class="m-primary"><code>${esc(e.pattern)}</code></td><td data-label="${esc(t('blacklist.added_at'))}" style="font-size:12px">${fmtFull(e.created_at)}</td>
+          <td class="m-actions"><button class="btn btn-sm btn-ghost" data-del="${e.id}">${icon('trash')}</button></td></tr>`).join('')
+        : `<tr class="m-empty"><td colspan="3" style="color:var(--text-3)">${t('blacklist.empty')}</td></tr>`}</tbody>
       </table></div>
     </div></div>`;
   el.querySelector('#gb-add').addEventListener('click', async () => {
@@ -466,15 +535,15 @@ async function auditView(el, page = 1) {
   const pages = Math.max(1, Math.ceil(r.total / r.pageSize));
   el.innerHTML = `
     <div class="card"><div class="card-head"><h3>${t('audit.count', { n: r.total })}</h3></div>
-    <div class="table-wrap"><table class="table">
+    <div class="table-wrap"><table class="table adm-table">
       <thead><tr><th>${t('audit.time')}</th><th>${t('audit.actor')}</th><th>${t('audit.action')}</th><th>${t('audit.detail')}</th><th>IP</th></tr></thead>
       <tbody>${r.logs.map(l => `
         <tr>
-          <td style="font-size:12px;white-space:nowrap">${fmtFull(l.created_at)}</td>
-          <td style="font-size:12.5px">${esc(l.actor || '-')}</td>
-          <td><span class="badge">${esc(l.action)}</span></td>
-          <td style="font-size:12px;color:var(--text-2);max-width:360px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(l.detail)}">${esc(l.detail)}</td>
-          <td style="font-size:12px">${esc(l.ip || '')}</td>
+          <td data-label="${esc(t('audit.time'))}" style="font-size:12px;white-space:nowrap">${fmtFull(l.created_at)}</td>
+          <td data-label="${esc(t('audit.actor'))}" style="font-size:12.5px">${esc(l.actor || '-')}</td>
+          <td class="m-primary"><span class="badge">${esc(l.action)}</span></td>
+          <td data-label="${esc(t('audit.detail'))}" class="m-wrap-text" style="font-size:12px;color:var(--text-2);max-width:360px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(l.detail)}">${esc(l.detail)}</td>
+          <td data-label="IP" style="font-size:12px">${esc(l.ip || '-')}</td>
         </tr>`).join('')}</tbody>
     </table></div>
     <div class="list-foot"><span>${t('audit.page', { p: r.page, t: pages })}</span><span style="display:flex;gap:6px">
@@ -584,7 +653,7 @@ async function storageView(el) {
             <option value="custom" ${isCustomDays ? 'selected' : ''}>${t('storage.retention_custom')}</option>
           </select>
         </div>
-        <div class="field" id="ret-custom-wrap" style="width:200px;${isCustomDays ? '' : 'display:none'}">
+        <div class="field ret-custom-wrap" id="ret-custom-wrap" style="${isCustomDays ? '' : 'display:none'}">
           <label for="ret-custom">${t('storage.retention_custom_label')}</label>
           <input class="input" id="ret-custom" type="number" min="1" max="36500" step="1" value="${isCustomDays ? curDays : 30}">
         </div>
@@ -612,9 +681,9 @@ async function storageView(el) {
         <div class="stat-card"><div class="label">${t('storage.att_local')}</div><div class="value" id="as-local">${st.localCount || 0}</div><div class="hint" id="as-local-b">${fmtBytes(st.localBytes || 0)}</div></div>
         <div class="stat-card"><div class="label">${t('storage.att_remote')}</div><div class="value" id="as-remote">${st.remoteCount || 0}</div><div class="hint" id="as-remote-b">${fmtBytes(st.remoteBytes || 0)}</div></div>
       </div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;align-items:center">
-        <input class="input" id="att-q" style="flex:1;min-width:200px" placeholder="${esc(t('storage.att_search'))}">
-        <select class="input" id="att-loc" style="width:140px">
+      <div class="adm-att-filters" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;align-items:center">
+        <input class="input" id="att-q" style="flex:1;min-width:180px" placeholder="${esc(t('storage.att_search'))}">
+        <select class="input adm-att-loc" id="att-loc">
           <option value="all">${t('storage.att_loc_all')}</option>
           <option value="local">${t('storage.att_loc_local')}</option>
           <option value="remote">${t('storage.att_loc_remote')}</option>
@@ -794,7 +863,7 @@ async function storageView(el) {
       syncBatchBtn();
       const pages = Math.max(1, Math.ceil((r.total || 0) / (r.pageSize || 25)));
       tableBox.innerHTML = attState.items.length ? `
-        <div class="table-wrap"><table class="table">
+        <div class="table-wrap"><table class="table adm-table">
           <thead><tr>
             <th style="width:28px"><input type="checkbox" id="att-sel-all"></th>
             <th>${t('storage.att_filename')}</th>
@@ -808,17 +877,17 @@ async function storageView(el) {
           </tr></thead>
           <tbody>${attState.items.map(a => `
             <tr>
-              <td><input type="checkbox" data-att-chk="${a.id}" ${attState.selected.has(a.id) ? 'checked' : ''}></td>
-              <td style="max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(a.filename)} (${esc(a.content_type)})">
+              <td class="m-check-cell"><input type="checkbox" data-att-chk="${a.id}" ${attState.selected.has(a.id) ? 'checked' : ''}></td>
+              <td class="m-primary" style="max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(a.filename)} (${esc(a.content_type)})">
                 <b>${esc(a.filename)}</b>${a.is_inline ? ' <span class="badge">inline</span>' : ''}
               </td>
-              <td style="font-size:12.5px">${esc(a.user_address || '-')}</td>
-              <td style="max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12.5px;color:var(--text-2)" title="${esc(a.subject)}">${esc(a.subject || '-')}</td>
-              <td style="white-space:nowrap">${fmtBytes(a.size)}</td>
-              <td><span class="badge ${a.storage === 'local' ? '' : 'badge-blue'}">${a.storage === 'local' ? t('storage.local') : esc(a.storage.toUpperCase())}</span></td>
-              <td style="font-size:12px;white-space:nowrap">${fmtFull(a.created_at)}</td>
-              <td style="white-space:nowrap">${expiryBadge(a)}</td>
-              <td style="white-space:nowrap">
+              <td data-label="${esc(t('storage.att_owner'))}" style="font-size:12.5px">${esc(a.user_address || '-')}</td>
+              <td data-label="${esc(t('storage.att_subject'))}" class="m-wrap-text" style="max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12.5px;color:var(--text-2)" title="${esc(a.subject)}">${esc(a.subject || '-')}</td>
+              <td data-label="${esc(t('storage.att_size_col'))}" style="white-space:nowrap">${fmtBytes(a.size)}</td>
+              <td data-label="${esc(t('storage.att_storage_col'))}"><span class="badge ${a.storage === 'local' ? '' : 'badge-blue'}">${a.storage === 'local' ? t('storage.local') : esc(a.storage.toUpperCase())}</span></td>
+              <td data-label="${esc(t('storage.att_created'))}" style="font-size:12px;white-space:nowrap">${fmtFull(a.created_at)}</td>
+              <td data-label="${esc(t('storage.att_expiry'))}" style="white-space:nowrap">${expiryBadge(a)}</td>
+              <td class="m-actions" style="white-space:nowrap">
                 <button class="btn btn-sm btn-ghost" type="button" data-att-view="${a.id}" title="${t('storage.att_view')}">${icon('eye')}</button>
                 <a class="btn btn-sm btn-ghost" href="/api/admin/attachments/${a.id}/download" title="${t('storage.att_download')}">${icon('download')}</a>
                 <button class="btn btn-sm btn-ghost" type="button" data-att-del="${a.id}" title="${t('mail.delete')}">${icon('trash')}</button>
@@ -906,7 +975,7 @@ async function sysView(el) {
       </div>
       <div class="kv-row">
         <div><div class="k">${t('sys.regcode')}</div><div class="d">${t('sys.regcode_d')}</div></div>
-        <input class="input" id="ss-code" style="width:180px" value="${esc(r.adminCode)}">
+        <input class="input adm-regcode-input" id="ss-code" value="${esc(r.adminCode)}">
       </div>
       <div style="margin-top:16px"><button class="btn btn-primary" id="ss-save">${t('sys.save')}</button></div>
     </div></div>
@@ -920,7 +989,7 @@ async function sysView(el) {
     </div></div>
 
     <div class="card" style="margin-top:16px"><div class="card-head"><h3>${t('sys.test')}</h3></div><div class="card-body">
-      <div style="display:flex;gap:9px">
+      <div class="adm-inline-form" style="display:flex;gap:9px">
         <input class="input" id="ss-test-to" placeholder="${t('sys.test_ph')}">
         <button class="btn btn-primary" id="ss-test">${t('sys.test_btn')}</button>
       </div>

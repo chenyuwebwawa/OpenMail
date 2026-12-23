@@ -16,8 +16,8 @@ export async function render(main) {
           <button class="btn btn-primary" id="new">${icon('plus')} ${t('contacts.new')}</button>
         </div>
       </div>
-      <div style="display:flex;gap:18px;align-items:flex-start">
-        <div class="card" style="width:210px;flex-shrink:0;padding:9px">
+      <div class="contacts-layout">
+        <div class="card contacts-sidebar">
           <div id="group-list"></div>
         </div>
         <div class="card" style="flex:1;min-width:0">

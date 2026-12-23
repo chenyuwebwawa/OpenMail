@@ -295,6 +295,19 @@ CREATE TABLE IF NOT EXISTS outbound_queue (
   status TEXT DEFAULT 'queued',
   created_at INTEGER
 );
+
+CREATE TABLE IF NOT EXISTS unsubscribed_senders (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  sender_addr TEXT NOT NULL,
+  sender_name TEXT DEFAULT '',
+  list_id TEXT DEFAULT '',
+  method TEXT DEFAULT '',
+  action_taken TEXT DEFAULT '',
+  unsubscribed_at INTEGER NOT NULL,
+  UNIQUE(user_id, sender_addr)
+);
+CREATE INDEX IF NOT EXISTS idx_unsub_user ON unsubscribed_senders(user_id, sender_addr);
 `;
 
 db.exec(SCHEMA);
@@ -314,6 +327,18 @@ function migrate() {
   }
   if (!cols('messages').includes('is_pinned')) {
     db.exec('ALTER TABLE messages ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!cols('messages').includes('list_unsubscribe')) {
+    db.exec("ALTER TABLE messages ADD COLUMN list_unsubscribe TEXT NOT NULL DEFAULT ''");
+  }
+  if (!cols('messages').includes('list_unsubscribe_post')) {
+    db.exec("ALTER TABLE messages ADD COLUMN list_unsubscribe_post TEXT NOT NULL DEFAULT ''");
+  }
+  if (!cols('messages').includes('list_id')) {
+    db.exec("ALTER TABLE messages ADD COLUMN list_id TEXT NOT NULL DEFAULT ''");
+  }
+  if (!cols('messages').includes('is_subscription')) {
+    db.exec('ALTER TABLE messages ADD COLUMN is_subscription INTEGER NOT NULL DEFAULT 0');
   }
   if (!cols('outbound_queue').includes('created_at')) {
     db.exec('ALTER TABLE outbound_queue ADD COLUMN created_at INTEGER');

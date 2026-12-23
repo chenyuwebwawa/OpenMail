@@ -11,7 +11,7 @@
   <img src="docs/screenshots/admin-dns.png" width="49%" alt="DNS configuration helper" />
 </p>
 
-[简体中文文档](README.zh-CN.md) · [OpenMail 1.2.0 release notes (中文)](CHANGELOG.md)
+[简体中文文档](README.zh-CN.md) · [OpenMail 1.3.0 release notes (中文)](CHANGELOG.md)
 
 ---
 
@@ -33,13 +33,14 @@ It is ideal for personal mail, small teams, homelabs, and as a readable codebase
 | --- | --- |
 | Send & receive | Inbound SMTP (port 25 MX), authenticated Submission (587), implicit-TLS SMTPS (465); multiple accounts per instance |
 | Operations | Read / write / reply / reply-all / forward, batch multi-select move, delete, star, mark read |
-| Drafts & scheduling | Server-side autosaving drafts every 12 s, scheduled send with a delivery scheduler |
+| Drafts & scheduling | Server-side autosaving drafts every 12 s; dedicated Scheduled view with timezone, presets, countdown, reschedule, cancel, and send-now |
+| **Subscriptions** | Gmail-style Manage Subscriptions: auto-detects newsletters & `List-Unsubscribe` (RFC 8058 One-Click), supports unsubscribe, auto-filtering, and purging |
 | Attachments | Upload, download, preview; drag & drop; **paste screenshots directly into the composer**; inline images via CID |
 | Search | Full-text across sender, recipients, subject, body; per-folder or global |
 | Organization | Folders (system + custom), stars, unread filters, **drag & drop messages between folders** |
 | Threading | Conversations grouped by `References` / `In-Reply-To` / normalized subject |
 | Hygiene | One-click archive of read inbox mail, empty trash / junk |
-| **AI assistant** | Use an OpenAI-compatible API to translate mail into 13 languages, analyze messages and draft replies inline. Compose with tone control and undo |
+| **AI assistant** | OpenAI-compatible AI for inline translate (13 languages), analysis, smart replies, event extraction, phishing check, email Q&A, inbox digest, compose draft/polish/expand/shorten/grammar/subjects, and natural-language filter rules |
 | **Email templates** | Save recurring mail as templates, **import HTML templates** (.html file or paste) or **generate them with AI**; one-click insert in the composer |
 
 ### Contacts
@@ -58,7 +59,7 @@ Add / edit / delete, groups, search, **vCard & CSV import/export**, recipient au
 Multiple domains per instance · per-mailbox storage quotas · aliases with forwarding · **Catch-all per domain** · automatic 2048-bit DKIM key generation with copy-paste DNS records.
 
 ### Admin dashboard
-Live stats & 14-day send/receive chart · user CRUD / ban / quota / password reset · domain & DKIM management · alias manager · outbound queue inspector · global blacklist · audit log browser · SMTP test · one-click SQLite backup.
+Full desktop & mobile responsive console (quick module hub + cardized tables on phones) · live stats & 14-day send/receive chart · user CRUD / ban / quota / password reset · domain & DKIM management · alias manager · outbound queue inspector · global blacklist · audit log browser · attachment storage & expiration · SMTP test · one-click SQLite backup.
 
 ### Anti-spam & authentication
 - Inbound authentication via **SPF, DKIM and DMARC** verification (`mailauth`)

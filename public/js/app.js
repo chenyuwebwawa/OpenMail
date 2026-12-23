@@ -51,10 +51,10 @@ export async function render() {
       <nav class="app-nav">
         <div class="nav-logo">${logoSvg(27)} OpenMail</div>
         <div class="nav-items">
-          <button class="nav-item" data-nav="mail">${icon('mail')}<span>${t('nav.mail')}</span></button>
-          <button class="nav-item" data-nav="contacts">${icon('users')}<span>${t('nav.contacts')}</span></button>
-          ${API.user?.role === 'admin' ? `<button class="nav-item" data-nav="admin">${icon('chart')}<span>${t('nav.admin')}</span></button>` : ''}
-          <button class="nav-item" data-nav="settings">${icon('gear')}<span>${t('nav.settings')}</span></button>
+          <button class="nav-item" data-nav="mail" title="${esc(t('nav.mail'))}">${icon('mail')}<span>${t('nav.mail')}</span></button>
+          <button class="nav-item" data-nav="contacts" title="${esc(t('nav.contacts'))}">${icon('users')}<span>${t('nav.contacts')}</span></button>
+          ${API.user?.role === 'admin' ? `<button class="nav-item" data-nav="admin" title="${esc(t('nav.admin'))}">${icon('chart')}<span>${t('nav.admin')}</span></button>` : ''}
+          <button class="nav-item" data-nav="settings" title="${esc(t('nav.settings'))}">${icon('gear')}<span>${t('nav.settings')}</span></button>
         </div>
         <div class="nav-foot">
           <div class="nav-user">
@@ -64,12 +64,14 @@ export async function render() {
               <div class="addr">${esc(API.user?.address || '')}</div>
             </div>
           </div>
-          <button class="nav-item" data-theme-toggle>${icon('sun')}<span>${t('nav.theme')}</span></button>
-          <button class="nav-item" data-logout>${icon('logout')}<span>${t('nav.logout')}</span></button>
-          ${CREDIT_HTML}
+          <button class="nav-item" data-theme-toggle title="${esc(t('nav.theme'))}">${icon('sun')}<span>${t('nav.theme')}</span></button>
+          <button class="nav-item" data-logout title="${esc(t('nav.logout'))}">${icon('logout')}<span>${t('nav.logout')}</span></button>
         </div>
       </nav>
-      <main class="app-main" id="main"></main>
+      <div class="app-content">
+        <main class="app-main" id="main"></main>
+        <footer class="app-footer">${CREDIT_HTML}</footer>
+      </div>
       <nav class="app-tabbar">
         <button data-nav="mail" class="${route === 'mail' ? 'active' : ''}">${icon('mail')}<span>${t('nav.mail')}</span></button>
         <button data-nav="contacts" class="${route === 'contacts' ? 'active' : ''}">${icon('users')}<span>${t('nav.contacts')}</span></button>

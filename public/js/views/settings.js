@@ -1,5 +1,5 @@
 // 设置：个人资料 / 安全 / 客户端与服务 / 过滤规则 / 黑名单 / 语言 / AI 助手 / 邮件模板（i18n 已接入）
-import { API, icon, toast, esc, modal, fmtFull, fmtBytes, copyText } from '../api.js';
+import { API, icon, toast, esc, modal, fmtFull, fmtBytes, copyText, toggleTheme, CREDIT_HTML } from '../api.js';
 import { t, getLocale, setLocale, installedLocales } from '../i18n.js';
 
 let section = 'profile';
@@ -8,7 +8,13 @@ export async function render(main) {
   section = 'profile';
   main.innerHTML = `
     <div class="page">
-      <div class="page-head"><div><h2>${t('settings.title')}</h2><div class="sub">${t('settings.sub')}</div></div></div>
+      <div class="page-head">
+        <div><h2>${t('settings.title')}</h2><div class="sub">${t('settings.sub')}</div></div>
+        <div class="mobile-only-actions">
+          <button class="btn btn-sm" id="s-m-theme" type="button">${icon('sun')} ${t('nav.theme')}</button>
+          <button class="btn btn-sm btn-danger" id="s-m-logout" type="button">${icon('logout')} ${t('nav.logout')}</button>
+        </div>
+      </div>
       <div class="settings-grid">
         <div class="settings-nav">
           <button data-s="profile" class="active">${t('settings.profile')}</button>
@@ -22,12 +28,19 @@ export async function render(main) {
         </div>
         <div id="s-body" style="flex:1;min-width:0"></div>
       </div>
+      <div class="mobile-credit">${CREDIT_HTML}</div>
     </div>`;
   main.querySelectorAll('[data-s]').forEach(b => b.addEventListener('click', () => {
     section = b.dataset.s;
     main.querySelectorAll('[data-s]').forEach(x => x.classList.toggle('active', x.dataset.s === section));
     renderSection();
   }));
+  main.querySelector('#s-m-theme')?.addEventListener('click', toggleTheme);
+  main.querySelector('#s-m-logout')?.addEventListener('click', () => {
+    API.logout();
+    toast(t('nav.logout'), 'ok');
+    location.hash = '#/login';
+  });
   renderSection();
 }
 
@@ -104,7 +117,8 @@ async function aiView(el) {
         <span id="ai-test-out" style="font-size:12.5px;color:var(--text-3);word-break:break-all"></span>
       </div>
       <div style="margin-top:18px;padding:14px 16px;background:var(--bg-hover);border-radius:9px;font-size:12px;color:var(--text-2);line-height:1.9">
-        <b>${t('ai.title')} · ${t('ai.write')}</b> · ${t('ai.translate')} · ${t('ai.analyze')} · ${t('tpl.ai_gen')}<br>
+        <b>${t('ai.scenarios_all_title')}</b><br>
+        ${t('ai.write')} · ${t('ai.polish')}/${t('ai.expand')}/${t('ai.shorten')}/${t('ai.fix_grammar')} · ${t('ai.suggest_subjects')} · ${t('ai.translate')} · ${t('ai.analyze')} · ${t('ai.smart_replies')} · ${t('ai.extract_event')} · ${t('ai.security_check')} · ${t('ai.ask_btn')} · ${t('ai.digest_btn')} · ${t('filters.ai_gen')} · ${t('tpl.ai_gen')}<br>
         ${t('ai.baseUrlHint')} · OpenAI / DeepSeek / Moonshot / GLM / Ollama（${esc('OpenAI-compatible')}）
       </div>
     </div></div>`;
@@ -448,21 +462,27 @@ async function servicesView(el) {
   const r = await API.get('/services/config');
   const p = r.prefs;
   const ep = r.endpoints;
-  const copyRow = (label, value) => `
-    <div class="svc-kv">
-      <span>${esc(label)}</span>
-      <span style="display:inline-flex;align-items:center;gap:4px;max-width:74%;justify-content:flex-end">
+  const copyRow = (label, value) => {
+    const isLong = String(value || '').length > 26 || /^https?:\/\//i.test(String(value || ''));
+    return `
+    <div class="svc-kv ${isLong ? 'svc-kv-stack' : ''}">
+      <span class="svc-kv-label">${esc(label)}</span>
+      <span class="svc-kv-val">
         <code title="${esc(value)}">${esc(value)}</code>
-        <button class="copy-btn" type="button" data-copy="${esc(value)}" title="${t('dom.copied')}">${icon('copy')}</button>
+        <button class="copy-btn" type="button" data-copy="${esc(value)}" title="${t('dom.copy')}">${icon('copy')}</button>
       </span>
     </div>`;
+  };
 
-  const card = (id, title, desc, checked, rows) => `
+  const card = (id, title, desc, checked, rows, ic = 'server') => `
     <div class="svc-card">
       <div class="svc-head">
-        <div>
-          <h4>${icon('server')} ${esc(title)}</h4>
-          <div style="font-size:12px;color:var(--text-3);margin-top:2px">${esc(desc)}</div>
+        <div class="svc-head-main">
+          <span class="svc-icon">${icon(ic)}</span>
+          <div class="svc-head-text">
+            <h4>${esc(title)}</h4>
+            <div class="svc-desc">${esc(desc)}</div>
+          </div>
         </div>
         <label class="switch"><input type="checkbox" data-svc="${id}" ${checked ? 'checked' : ''}><span class="slider"></span></label>
       </div>
@@ -484,26 +504,26 @@ async function servicesView(el) {
             copyRow(t('svc.host'), ep.imap.host) +
             copyRow(t('svc.ssl_port'), String(ep.imap.sslPort)) +
             copyRow(t('svc.starttls_port'), String(ep.imap.port)) +
-            copyRow(t('svc.user'), r.username))}
+            copyRow(t('svc.user'), r.username), 'inbox')}
           ${card('pop3Enabled', 'POP3 / POP3S', t('svc.pop3_desc'), p.pop3Enabled,
             copyRow(t('svc.host'), ep.pop3.host) +
             copyRow(t('svc.ssl_port'), String(ep.pop3.sslPort)) +
             copyRow(t('svc.starttls_port'), String(ep.pop3.port)) +
-            copyRow(t('svc.user'), r.username))}
+            copyRow(t('svc.user'), r.username), 'download')}
           ${card('smtpEnabled', 'SMTP / SMTPS', t('svc.smtp_desc'), p.smtpEnabled,
             copyRow(t('svc.host'), ep.smtp.host) +
             copyRow(t('svc.ssl_port'), String(ep.smtp.sslPort)) +
             copyRow(t('svc.starttls_port'), String(ep.smtp.port)) +
-            copyRow(t('svc.user'), r.username))}
+            copyRow(t('svc.user'), r.username), 'send')}
           ${card('exchangeEnabled', 'Exchange', t('svc.exchange_desc'), p.exchangeEnabled,
             copyRow(t('svc.host'), ep.exchange.host) +
             copyRow(t('svc.autodiscover'), ep.exchange.autodiscoverUrl) +
             copyRow(t('svc.activesync'), ep.exchange.activesyncUrl) +
-            copyRow(t('svc.autoconfig'), ep.exchange.autoconfigUrl))}
+            copyRow(t('svc.autoconfig'), ep.exchange.autoconfigUrl), 'server')}
           ${card('carddavEnabled', 'CardDAV', t('svc.carddav_desc'), p.carddavEnabled,
             copyRow(t('svc.carddav_url'), ep.carddav.url) +
             copyRow(t('svc.carddav_ab'), ep.carddav.addressbookUrl) +
-            copyRow(t('svc.user'), r.username))}
+            copyRow(t('svc.user'), r.username), 'users')}
         </div>
       </div>
     </div>
@@ -613,6 +633,15 @@ async function filtersView(el) {
   const opName = { contains: t('filters.contains'), starts_with: t('filters.starts'), equals: t('filters.equals') };
   el.innerHTML = `
     <div class="card"><div class="card-head"><h3>${t('filters.card')}</h3><button class="btn btn-primary btn-sm" id="f-new">${icon('plus')} ${t('filters.new')}</button></div>
+      <div class="card-body" style="padding-bottom:8px">
+        <div class="ai-tools" style="margin:0 0 12px">
+          <div class="ai-actions">
+            <input class="input ai-instruction" id="fa-desc" placeholder="${esc(t('filters.ai_ph'))}" maxlength="800">
+            <button type="button" class="btn btn-sm ai-action" id="f-ai">${icon('sparkles')} ${t('filters.ai_gen')}</button>
+          </div>
+          <div id="fa-status" role="status" class="field-hint"></div>
+        </div>
+      </div>
       <div class="table-wrap"><table class="table">
         <thead><tr><th>${t('filters.name')}</th><th>${t('filters.cond')}</th><th>${t('filters.action')}</th><th>${t('filters.status')}</th><th></th></tr></thead>
         <tbody>
@@ -631,6 +660,29 @@ async function filtersView(el) {
       </table></div>
     </div>`;
   el.querySelector('#f-new').addEventListener('click', () => newFilter(folders));
+  const aiBtn = el.querySelector('#f-ai');
+  const aiDesc = el.querySelector('#fa-desc');
+  const aiStatus = el.querySelector('#fa-status');
+  const runAiFilter = async () => {
+    const desc = aiDesc.value.trim();
+    if (!desc) return aiDesc.focus();
+    aiBtn.disabled = true;
+    aiStatus.textContent = t('ai.generating');
+    aiStatus.style.color = 'var(--text-3)';
+    try {
+      const res = await API.post('/ai/filter-rule', { description: desc, lang: getLocale() });
+      aiStatus.textContent = res.rule?.explanation || '';
+      aiStatus.style.color = 'var(--success)';
+      newFilter(folders, res.rule);
+    } catch (e) {
+      aiStatus.textContent = e.message;
+      aiStatus.style.color = 'var(--danger)';
+    } finally {
+      aiBtn.disabled = false;
+    }
+  };
+  aiBtn.addEventListener('click', runAiFilter);
+  aiDesc.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); runAiFilter(); } });
   el.querySelectorAll('[data-del]').forEach(b => b.addEventListener('click', async () => {
     await API.del('/filters/' + b.dataset.del);
     toast(t('contacts.deleted'), 'ok');
@@ -643,26 +695,34 @@ async function filtersView(el) {
   }));
 }
 
-function newFilter(folders) {
+function newFilter(folders, preset = null) {
+  const initAction = preset?.action || 'move_to';
   const m = modal({
     title: t('filters.new_title'),
     body: `
-      <div class="field"><label>${t('filters.rulename')}</label><input class="input" id="nf-name" placeholder="${t('filters.rulename_ph')}"></div>
+      ${preset?.explanation ? `<div class="field-hint" style="margin:0 0 12px;padding:8px 11px;border-radius:8px;background:var(--primary-soft);color:var(--primary)">${esc(preset.explanation)}</div>` : ''}
+      <div class="field"><label>${t('filters.rulename')}</label><input class="input" id="nf-name" placeholder="${t('filters.rulename_ph')}" value="${esc(preset?.name || '')}"></div>
       <div class="form-row">
         <div class="field"><label>${t('filters.field')}</label><select class="input" id="nf-field">
-          <option value="from">${t('filters.f_from')}</option><option value="to">${t('filters.f_to')}</option><option value="subject">${t('filters.f_subject')}</option>
+          <option value="from" ${preset?.field === 'from' ? 'selected' : ''}>${t('filters.f_from')}</option>
+          <option value="to" ${preset?.field === 'to' ? 'selected' : ''}>${t('filters.f_to')}</option>
+          <option value="subject" ${preset?.field === 'subject' ? 'selected' : ''}>${t('filters.f_subject')}</option>
         </select></div>
         <div class="field"><label>${t('filters.match')}</label><select class="input" id="nf-op">
-          <option value="contains">${t('filters.contains')}</option><option value="starts_with">${t('filters.starts')}</option><option value="equals">${t('filters.equals')}</option>
+          <option value="contains" ${preset?.operator === 'contains' ? 'selected' : ''}>${t('filters.contains')}</option>
+          <option value="starts_with" ${preset?.operator === 'starts_with' ? 'selected' : ''}>${t('filters.starts')}</option>
+          <option value="equals" ${preset?.operator === 'equals' ? 'selected' : ''}>${t('filters.equals')}</option>
         </select></div>
       </div>
-      <div class="field"><label>${t('filters.value')}</label><input class="input" id="nf-value" placeholder="newsletter@example.com"></div>
+      <div class="field"><label>${t('filters.value')}</label><input class="input" id="nf-value" placeholder="newsletter@example.com" value="${esc(preset?.value || '')}"></div>
       <div class="field"><label>${t('filters.act')}</label><select class="input" id="nf-action">
-        <option value="move_to">${t('filters.a_move')}</option><option value="mark_read">${t('filters.a_read')}</option>
-        <option value="star">${t('filters.a_star')}</option><option value="mark_junk">${t('filters.a_junk')}</option>
+        <option value="move_to" ${initAction === 'move_to' ? 'selected' : ''}>${t('filters.a_move')}</option>
+        <option value="mark_read" ${initAction === 'mark_read' ? 'selected' : ''}>${t('filters.a_read')}</option>
+        <option value="star" ${initAction === 'star' ? 'selected' : ''}>${t('filters.a_star')}</option>
+        <option value="mark_junk" ${initAction === 'mark_junk' ? 'selected' : ''}>${t('filters.a_junk')}</option>
       </select></div>
-      <div class="field" id="nf-folder-row" style="display:none"><label>${t('filters.target')}</label><select class="input" id="nf-folder">
-        ${folders.map(f => `<option value="${f.id}">${esc(f.name)}</option>`).join('')}
+      <div class="field" id="nf-folder-row" style="display:${initAction === 'move_to' ? 'block' : 'none'}"><label>${t('filters.target')}</label><select class="input" id="nf-folder">
+        ${folders.map(f => `<option value="${f.id}" ${Number(preset?.folderId) === f.id ? 'selected' : ''}>${esc(f.name)}</option>`).join('')}
       </select></div>`,
     footer: `<button class="btn" data-close>${t('contacts.cancel')}</button><button class="btn btn-primary" id="nf-ok">${t('filters.create')}</button>`,
   });

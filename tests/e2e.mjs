@@ -109,6 +109,36 @@ function startMockAiServer() {
     if (joined.includes('email analysis assistant')) {
       return JSON.stringify({ summary: 'Mock 摘要', key_points: ['要点一', '要点二'], sentiment: 'neutral', action_items: ['回复确认'], suggested_reply_hint: '建议礼貌回复' });
     }
+    if (joined.includes('expert email editor')) {
+      return JSON.stringify({ body_html: '<p>已润色的邮件正文</p>', notes: ['优化了措辞'] });
+    }
+    if (joined.includes('subject line specialist')) {
+      return JSON.stringify({ subjects: ['备选主题 A', '备选主题 B', '备选主题 C'] });
+    }
+    if (joined.includes('3 distinct smart reply')) {
+      return JSON.stringify({ replies: [
+        { label: '确认收到', tone: 'friendly', body_html: '<p>收到，感谢！</p>' },
+        { label: '约时间沟通', tone: 'professional', body_html: '<p>方便周三下午沟通吗？</p>' },
+      ] });
+    }
+    if (joined.includes('extract calendar events')) {
+      return JSON.stringify({ found: true, title: '产品评审会', start: '2026-12-25T10:00', end: '2026-12-25T11:00', location: '会议室 A', note: '评审新版本' });
+    }
+    if (joined.includes('email q&a assistant')) {
+      return '根据邮件内容，截止日期是本周五下午 5 点。';
+    }
+    if (joined.includes('security & phishing analyst')) {
+      return JSON.stringify({ risk: 'low', summary: '未发现明显钓鱼特征', flags: ['发件人正常'], advice: '可正常回复' });
+    }
+    if (joined.includes('executive email briefing')) {
+      const userJson = body.messages?.[1]?.content || '[]';
+      let firstId = 1;
+      try { firstId = JSON.parse(userJson)[0]?.id || 1; } catch {}
+      return JSON.stringify({ overview: '共收到多封测试邮件', urgent: [{ id: firstId, subject: '重要邮件', from: 'bob@localhost', reason: '需要尽快回复' }], action_items: ['确认周报'], notifications: ['系统通知'], suggestion: '优先回复重要邮件' });
+    }
+    if (joined.includes('filtering requests')) {
+      return JSON.stringify({ name: 'GitHub 通知归档', field: 'from', operator: 'contains', value: 'github.com', action: 'mark_read', folderId: null, explanation: '自动将来自 github.com 的通知标为已读' });
+    }
     if (joined.includes('template designer')) return htmlTemplate;
     if (joined.includes('translator')) return '这是译文内容';
     if (joined.includes('json') && joined.includes('subject')) return JSON.stringify({ subject: 'AI 主题', body_html: '<p>AI 正文</p>' });
@@ -629,6 +659,94 @@ async function main() {
   ok('推理模型仅返回 reasoning_content 时给出明确错误',
     aiThinking.status === 502 && /reasoning|推理/.test(aiThinking.json.error || ''),
     JSON.stringify(aiThinking.json).slice(0, 200));
+
+  console.log('\n== 18. 扩展 AI 使用场景 ==');
+  await api('PUT', '/api/ai/config', { token: tokA, body: { baseUrl: MOCK_AI_BASE, model: 'mock-gpt', apiKey: MOCK_AI_KEY, enabled: true } });
+  const aiRewrite = await api('POST', '/api/ai/rewrite', { token: tokA, body: { text: '明天开会请准时', action: 'polish', tone: 'professional' } });
+  ok('AI 润色/改写 (/ai/rewrite)', aiRewrite.status === 200 && /润色/.test(aiRewrite.json.body_html || '') && Array.isArray(aiRewrite.json.notes), JSON.stringify(aiRewrite.json));
+  const aiSubjects = await api('POST', '/api/ai/subjects', { token: tokA, body: { text: '这是关于季度目标和项目复盘的会议通知。' } });
+  ok('AI 建议主题 (/ai/subjects)', aiSubjects.status === 200 && aiSubjects.json.subjects?.length >= 2, JSON.stringify(aiSubjects.json));
+  const aiSmart = await api('POST', '/api/ai/smart-replies', { token: tokA, body: { subject: '项目进度', text: '请问本周五能否完成交付？', from: 'bob@localhost' } });
+  ok('AI 快捷回复建议 (/ai/smart-replies)', aiSmart.status === 200 && aiSmart.json.replies?.length >= 2, JSON.stringify(aiSmart.json));
+  const aiEv = await api('POST', '/api/ai/extract-event', { token: tokA, body: { subject: '产品评审会', text: '本周五上午 10:00 在会议室 A 开会' } });
+  ok('AI 提取日程 (/ai/extract-event)', aiEv.status === 200 && aiEv.json.found === true && !!aiEv.json.start, JSON.stringify(aiEv.json));
+  const aiAsk = await api('POST', '/api/ai/ask', { token: tokA, body: { subject: '合同', text: '截止日期为本周五下午 5 点。', question: '截止日期是什么？' } });
+  ok('AI 邮件问答 (/ai/ask)', aiAsk.status === 200 && /周五/.test(aiAsk.json.answer || ''), JSON.stringify(aiAsk.json));
+  const aiSec = await api('POST', '/api/ai/security-check', { token: tokA, body: { subject: '通知', text: '常规周报', from: 'bob@localhost' } });
+  ok('AI 安全与钓鱼检测 (/ai/security-check)', aiSec.status === 200 && ['low', 'medium', 'high'].includes(aiSec.json.risk), JSON.stringify(aiSec.json));
+  const aiDigest = await api('POST', '/api/ai/digest', { token: tokA, body: {} });
+  ok('AI 收件箱简报 (/ai/digest)', aiDigest.status === 200 && !!aiDigest.json.overview && aiDigest.json.count > 0, JSON.stringify(aiDigest.json));
+  const aiFilter = await api('POST', '/api/ai/filter-rule', { token: tokA, body: { description: '把来自 github.com 的通知自动标为已读' } });
+  ok('AI 自然语言过滤规则 (/ai/filter-rule)', aiFilter.status === 200 && aiFilter.json.rule?.value === 'github.com' && aiFilter.json.rule?.action === 'mark_read', JSON.stringify(aiFilter.json));
+
+  console.log('\n== 19. 定时发送优化管理 ==');
+  const future1 = Date.now() + 3600_000;
+  const future2 = Date.now() + 7200_000;
+  const scCreate = await api('POST', '/api/send', {
+    token: tokA,
+    body: { to: 'bob@localhost', subject: '可管理定时邮件', text: '待修改定时', scheduledAt: future1 },
+  });
+  ok('创建定时邮件', scCreate.status === 200 && scCreate.json.scheduled === true && !!scCreate.json.draftId, JSON.stringify(scCreate.json));
+  // 自动保存草稿（不传 scheduledAt）不应清空定时时间
+  const scAutosave = await api('PUT', `/api/drafts/${scCreate.json.draftId}`, {
+    token: tokA,
+    body: { to: 'bob@localhost', subject: '可管理定时邮件(已编辑)', text: '编辑后的正文' },
+  });
+  ok('草稿自动保存保留原有 scheduled_at', scAutosave.status === 200);
+  const scList = await api('GET', '/api/scheduled', { token: tokA });
+  const scItem = scList.json.messages?.find(m => m.id === scCreate.json.draftId);
+  ok('定时发送列表 (/api/scheduled) 包含该邮件且保留定时时间', scList.status === 200 && scItem && Math.abs(scItem.scheduled_at - future1) < 2000, JSON.stringify(scItem));
+  const scResched = await api('PATCH', `/api/scheduled/${scCreate.json.draftId}`, { token: tokA, body: { scheduledAt: future2 } });
+  ok('修改定时发送时间', scResched.status === 200 && Math.abs(scResched.json.scheduledAt - future2) < 2000);
+  const scSendNow = await api('POST', `/api/scheduled/${scCreate.json.draftId}/send-now`, { token: tokA });
+  ok('立即发送定时邮件 (/send-now)', scSendNow.status === 200 && !!scSendNow.json.sentId, JSON.stringify(scSendNow.json));
+  // 再建一封测试取消定时
+  const scCreate2 = await api('POST', '/api/send', {
+    token: tokA,
+    body: { to: 'bob@localhost', subject: '取消定时测试', text: '即将取消', scheduledAt: future1 },
+  });
+  const scCancel = await api('PATCH', `/api/scheduled/${scCreate2.json.draftId}`, { token: tokA, body: { cancel: true } });
+  const scListAfter = await api('GET', '/api/scheduled', { token: tokA });
+  ok('取消定时转回草稿箱', scCancel.status === 200 && scCancel.json.cancelled === true && !scListAfter.json.messages?.some(m => m.id === scCreate2.json.draftId));
+
+  console.log('\n== 20. 邮箱订阅管理（Gmail 风格） ==');
+  const subRaw = [
+    'From: Digest Weekly <newsletter@digest-demo.org>',
+    'To: alice@localhost',
+    'Subject: Weekly Product Digest #42',
+    'Message-ID: <digest-42@digest-demo.org>',
+    'List-Id: <weekly.digest-demo.org>',
+    'List-Unsubscribe: <https://digest-demo.org/unsub?u=alice>, <mailto:unsub@digest-demo.org?subject=unsubscribe>',
+    'List-Unsubscribe-Post: List-Unsubscribe=One-Click',
+    'Date: ' + new Date().toUTCString(),
+    'MIME-Version: 1.0',
+    'Content-Type: text/html; charset=UTF-8',
+    '',
+    '<p>Welcome to this week digest! <a href="https://digest-demo.org/unsub">Unsubscribe</a></p>',
+  ].join('\r\n');
+  let subMxOk = true;
+  try { await sendRawSmtp({ port: SMTP_PORT, from: 'newsletter@digest-demo.org', to: 'alice@localhost', data: subRaw }); }
+  catch (e) { subMxOk = false; console.log('  订阅邮件投递失败:', e.message); }
+  ok('投递带 List-Unsubscribe 头的订阅邮件', subMxOk);
+  const subDetected = await until(async () => {
+    const r = await api('GET', '/api/subscriptions?filter=active', { token: tokA });
+    return r.json.subscriptions?.some(s => s.senderAddr === 'newsletter@digest-demo.org');
+  }, 8000);
+  ok('订阅管理自动识别发件人与退订方式', subDetected);
+  const subsRes = await api('GET', '/api/subscriptions?filter=active', { token: tokA });
+  const demoSub = subsRes.json.subscriptions?.find(s => s.senderAddr === 'newsletter@digest-demo.org');
+  ok('正确解析 List-Unsubscribe 与 One-Click', !!demoSub?.unsubscribe?.httpUrl && demoSub?.unsubscribe?.oneClick === true, JSON.stringify(demoSub));
+  const doUnsub = await api('POST', '/api/subscriptions/unsubscribe', {
+    token: tokA,
+    body: { senderAddr: 'newsletter@digest-demo.org', blockFuture: true, futureAction: 'trash', deleteExisting: false },
+  });
+  ok('执行退订并写入本地过滤规则', doUnsub.status === 200 && doUnsub.json.ok === true, JSON.stringify(doUnsub.json));
+  const subsUnsubList = await api('GET', '/api/subscriptions?filter=unsubscribed', { token: tokA });
+  ok('退订后出现在已退订列表', subsUnsubList.json.subscriptions?.some(s => s.senderAddr === 'newsletter@digest-demo.org'));
+  const doResub = await api('POST', '/api/subscriptions/resubscribe', { token: tokA, body: { senderAddr: 'newsletter@digest-demo.org' } });
+  ok('恢复订阅 (/resubscribe)', doResub.status === 200 && doResub.json.ok === true);
+  const doPurge = await api('POST', '/api/subscriptions/purge', { token: tokA, body: { senderAddr: 'newsletter@digest-demo.org' } });
+  ok('批量清理订阅历史邮件 (/purge)', doPurge.status === 200 && doPurge.json.moved >= 1, JSON.stringify(doPurge.json));
 
   console.log('\n' + '='.repeat(50));
   console.log(`结果: ${passed} 通过, ${failed} 失败`);

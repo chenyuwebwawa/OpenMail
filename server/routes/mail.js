@@ -11,11 +11,12 @@ import { requireAuth, logAudit } from '../util/auth.js';
 import {
   listMessages, searchAllFolders, searchCorrespondence, getMessageFull, getMessageRaw, moveMessages, trashMessages, reportJunk,
   deleteForever, setFlags, emptyFolder, archiveRead, countFolder, getFolderByType,
-  getOrCreateCustomFolder, ensureSystemFolders, makeSnippet,
+  getOrCreateCustomFolder, ensureSystemFolders, makeSnippet, listScheduledMessages,
 } from '../mail/mailstore.js';
 import { normalizePattern, setSenderRule } from '../mail/antispam.js';
 import { sendMessage } from '../mail/outbound.js';
 import { resolveRcpt } from '../mail/delivery.js';
+import { listUserSubscriptions, executeUnsubscribe, undoUnsubscribe, parseUnsubscribeTargets } from '../mail/subscriptions.js';
 
 const router = Router();
 
@@ -30,7 +31,11 @@ router.get('/folders', requireAuth(), (req, res) => {
     );
     return { ...f, total: c.total || 0, unread: c.unread || 0, starred: c.starred || 0 };
   });
-  res.json({ folders: result });
+  const drafts = result.find(f => f.type === 'drafts');
+  const scheduledCount = drafts
+    ? q.get('SELECT COUNT(*) AS c FROM messages WHERE user_id = ? AND folder_id = ? AND is_draft = 1 AND scheduled_at IS NOT NULL', req.user.id, drafts.id).c
+    : 0;
+  res.json({ folders: result, scheduledCount });
 });
 
 router.post('/folders', requireAuth(), (req, res) => {
@@ -113,6 +118,17 @@ router.get('/messages/:id', requireAuth(), (req, res) => {
   if (!m.is_read && req.query.peek !== '1' && !m.is_draft) {
     setFlags(req.user.id, [m.id], { is_read: true });
     m.is_read = 1;
+  }
+  if (!m.is_draft && m.from_addr) {
+    const rawRow = (!m.list_unsubscribe) ? q.get('SELECT raw_eml FROM messages WHERE id = ?', m.id) : null;
+    m.unsubscribe = parseUnsubscribeTargets({
+      listUnsubscribe: m.list_unsubscribe,
+      listUnsubscribePost: m.list_unsubscribe_post,
+      bodyHtml: m.body_html,
+      rawEml: rawRow?.raw_eml || '',
+    });
+    const unsub = q.get('SELECT unsubscribed_at FROM unsubscribed_senders WHERE user_id = ? AND sender_addr = ?', req.user.id, String(m.from_addr).trim().toLowerCase());
+    m.unsubscribed = !!unsub;
   }
   res.json({ message: m });
 });
@@ -246,10 +262,11 @@ router.post('/drafts', requireAuth(), (req, res) => {
   const b = req.body || {};
   const draftsFolder = getFolderByType(req.user.id, 'drafts');
   q.run(
-    `INSERT INTO messages(user_id, folder_id, message_id, from_name, from_addr, to_addrs, cc_addrs, bcc_addrs,
+    `INSERT INTO messages(user_id, folder_id, message_id, in_reply_to, refs, from_name, from_addr, to_addrs, cc_addrs, bcc_addrs,
        subject, body_text, body_html, snippet, size, is_draft, is_read, delivered_at, scheduled_at)
-     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     req.user.id, draftsFolder.id, `<draft-${Date.now()}-${Math.random().toString(36).slice(2)}@draft>`,
+    b.inReplyTo || '', b.references || '',
     req.user.display_name, req.user.address, b.to || '', b.cc || '', b.bcc || '',
     b.subject || '', b.text || '', b.html || '', makeSnippet(b.text, b.html),
     (b.text || '').length + (b.html || '').length, 1, 1, now(), b.scheduledAt ? parseInt(b.scheduledAt) : null
@@ -262,13 +279,106 @@ router.put('/drafts/:id', requireAuth(), (req, res) => {
   const b = req.body || {};
   const d = q.get('SELECT * FROM messages WHERE id = ? AND user_id = ? AND is_draft = 1', req.params.id, req.user.id);
   if (!d) return res.status(404).json({ error: '草稿不存在' });
+  const nextScheduled = 'scheduledAt' in b
+    ? (b.scheduledAt ? parseInt(b.scheduledAt) : null)
+    : d.scheduled_at;
   q.run(
     `UPDATE messages SET to_addrs = ?, cc_addrs = ?, bcc_addrs = ?, subject = ?, body_text = ?, body_html = ?,
-       snippet = ?, scheduled_at = ? WHERE id = ?`,
+       snippet = ?, in_reply_to = ?, refs = ?, scheduled_at = ? WHERE id = ?`,
     b.to || '', b.cc || '', b.bcc || '', b.subject || '', b.text || '', b.html || '',
-    makeSnippet(b.text, b.html), b.scheduledAt ? parseInt(b.scheduledAt) : null, d.id
+    makeSnippet(b.text, b.html),
+    b.inReplyTo !== undefined ? (b.inReplyTo || '') : d.in_reply_to,
+    b.references !== undefined ? (b.references || '') : d.refs,
+    nextScheduled, d.id
   );
   res.json({ ok: true });
+});
+
+// ---------- 定时发送管理 ----------
+router.get('/scheduled', requireAuth(), (req, res) => {
+  const messages = listScheduledMessages(req.user.id);
+  res.json({ messages, total: messages.length });
+});
+
+router.patch('/scheduled/:id', requireAuth(), (req, res) => {
+  const d = q.get('SELECT * FROM messages WHERE id = ? AND user_id = ? AND is_draft = 1', req.params.id, req.user.id);
+  if (!d) return res.status(404).json({ error: '定时邮件不存在' });
+  const b = req.body || {};
+  if (b.cancel) {
+    q.run("UPDATE messages SET scheduled_at = NULL, send_status = '', send_error = '' WHERE id = ? AND user_id = ?", d.id, req.user.id);
+    logAudit(req, 'mail.schedule_cancel', `取消定时发送 msg#${d.id} subject="${d.subject}"`);
+    return res.json({ ok: true, cancelled: true });
+  }
+  const when = parseInt(b.scheduledAt);
+  if (!when || Number.isNaN(when) || when < Date.now() - 5000) {
+    return res.status(400).json({ error: '定时发送时间无效或已过去' });
+  }
+  q.run("UPDATE messages SET scheduled_at = ?, send_status = '', send_error = '' WHERE id = ? AND user_id = ?", when, d.id, req.user.id);
+  logAudit(req, 'mail.schedule_update', `修改定时发送 msg#${d.id} at=${new Date(when).toISOString()}`);
+  res.json({ ok: true, scheduledAt: when });
+});
+
+router.post('/scheduled/:id/send-now', requireAuth(), async (req, res) => {
+  const d = q.get('SELECT * FROM messages WHERE id = ? AND user_id = ? AND is_draft = 1', req.params.id, req.user.id);
+  if (!d) return res.status(404).json({ error: '定时邮件不存在' });
+  try {
+    const atts = q.all('SELECT * FROM attachments WHERE message_id = ? AND user_id = ?', d.id, req.user.id)
+      .map(a => ({ filename: a.filename, path: a.path, size: a.size, contentType: a.content_type, cid: a.content_id || undefined }));
+    const result = await sendMessage(req.user, {
+      to: d.to_addrs, cc: d.cc_addrs, bcc: d.bcc_addrs,
+      subject: d.subject, html: d.body_html, text: d.body_text,
+      inReplyTo: d.in_reply_to, references: d.refs,
+    }, atts, d.id);
+    logAudit(req, 'mail.schedule_send_now', `立即发送定时邮件 subject="${d.subject}"`);
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// ---------- 邮箱订阅管理（Gmail 风格） ----------
+router.get('/subscriptions', requireAuth(), (req, res) => {
+  const { q: search = '', filter = 'active', sort = 'count' } = req.query;
+  res.json(listUserSubscriptions(req.user.id, { q: String(search), filter: String(filter), sort: String(sort) }));
+});
+
+router.post('/subscriptions/unsubscribe', requireAuth(), async (req, res) => {
+  try {
+    const b = req.body || {};
+    const result = await executeUnsubscribe(req.user, {
+      senderAddr: b.senderAddr,
+      senderName: b.senderName,
+      blockFuture: b.blockFuture !== false,
+      futureAction: ['trash', 'junk', 'archive'].includes(b.futureAction) ? b.futureAction : 'trash',
+      deleteExisting: !!b.deleteExisting,
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+router.post('/subscriptions/resubscribe', requireAuth(), (req, res) => {
+  try {
+    const result = undoUnsubscribe(req.user.id, req.body?.senderAddr);
+    logAudit(req, 'mail.resubscribe', `恢复订阅 ${result.senderAddr}`);
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+router.post('/subscriptions/purge', requireAuth(), (req, res) => {
+  const addr = normalizePattern(req.body?.senderAddr);
+  if (!addr || !addr.includes('@')) return res.status(400).json({ error: '无效的发件人地址' });
+  const ids = q.all(
+    `SELECT m.id FROM messages m JOIN folders f ON f.id = m.folder_id
+     WHERE m.user_id = ? AND LOWER(m.from_addr) = ? AND m.is_draft = 0 AND f.type NOT IN ('sent', 'drafts', 'trash')`,
+    req.user.id, addr
+  ).map(r => r.id);
+  if (ids.length) trashMessages(req.user.id, ids);
+  logAudit(req, 'mail.subscription_purge', `清理订阅历史邮件 sender=${addr} count=${ids.length}`);
+  res.json({ ok: true, moved: ids.length });
 });
 
 router.delete('/drafts/:id', requireAuth(), (req, res) => {
@@ -321,11 +431,13 @@ router.post('/attachments', requireAuth(), async (req, res) => {
       Object.assign(a, { path: temp, size });
     }
     const saved = await persistAttachment(req.user.id, a);
+    const targetMid = draftId ? Number(draftId) : draftMessageId(req.user.id);
     const info = q.run(
       'INSERT INTO attachments(message_id, user_id, filename, content_type, size, path, content_id, is_inline, created_at) VALUES(?,?,?,?,?,?,?,?,?)',
-      draftId ? Number(draftId) : draftMessageId(req.user.id), req.user.id,
+      targetMid, req.user.id,
       saved.filename, saved.contentType, saved.size, saved.path, saved.contentId, 0, now()
     );
+    q.run('UPDATE messages SET has_attachments = 1 WHERE id = ? AND user_id = ?', targetMid, req.user.id);
     if (saved.path === temp) temp = null;
     res.json({ id: info.lastInsertRowid, filename: saved.filename, size: saved.size });
   } catch {
@@ -370,7 +482,12 @@ for (const mode of ['download', 'inline']) {
 }
 
 router.delete('/attachments/:id', requireAuth(), (req, res) => {
+  const att = q.get('SELECT message_id FROM attachments WHERE id = ? AND user_id = ?', req.params.id, req.user.id);
   q.run('DELETE FROM attachments WHERE id = ? AND user_id = ?', req.params.id, req.user.id);
+  if (att) {
+    const left = q.get('SELECT COUNT(*) AS c FROM attachments WHERE message_id = ?', att.message_id).c;
+    q.run('UPDATE messages SET has_attachments = ? WHERE id = ? AND user_id = ?', left > 0 ? 1 : 0, att.message_id, req.user.id);
+  }
   res.json({ ok: true });
 });
 
@@ -388,30 +505,43 @@ router.post('/send', requireAuth(), async (req, res) => {
     // 定时发送：更新草稿的 scheduled_at，由调度器到点发出
     if (b.scheduledAt) {
       const when = parseInt(b.scheduledAt);
-      if (when > Date.now() - 5000) {
-        let sid = draftId;
-        if (!sid) {
-          const draftsFolder = getFolderByType(req.user.id, 'drafts');
-          q.run(
-            `INSERT INTO messages(user_id, folder_id, message_id, from_name, from_addr, to_addrs, cc_addrs, bcc_addrs,
-               subject, body_text, body_html, snippet, is_draft, is_read, delivered_at, scheduled_at)
-             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1,1,?,?)`,
-            req.user.id, draftsFolder.id, `<draft-${Date.now()}@sched>`, req.user.display_name, req.user.address,
-            b.to || '', b.cc || '', b.bcc || '', b.subject || '', b.text || '', b.html || '',
-            makeSnippet(b.text, b.html), now(), when
-          );
-          sid = q.get('SELECT last_insert_rowid() AS id').id;
-        } else {
-          q.run('UPDATE messages SET scheduled_at = ?, to_addrs = ?, cc_addrs = ?, bcc_addrs = ?, subject = ?, body_text = ?, body_html = ? WHERE id = ? AND user_id = ?',
-            when, b.to || '', b.cc || '', b.bcc || '', b.subject || '', b.text || '', b.html || '', sid, req.user.id);
-        }
-        // 附件挂到该草稿
-        if (b.attachmentDraftId && b.attachmentDraftId !== sid) {
-          q.run('UPDATE attachments SET message_id = ? WHERE message_id = ? AND user_id = ?', sid, b.attachmentDraftId, req.user.id);
-        }
-        logAudit(req, 'mail.schedule', `定时发送 subject="${b.subject}" at=${new Date(when).toISOString()}`);
-        return res.json({ scheduled: true, draftId: sid });
+      if (Number.isNaN(when) || when < Date.now() - 5000) {
+        return res.status(400).json({ error: '定时发送时间无效或已过去' });
       }
+      if (!String(b.to || '').trim() && !String(b.cc || '').trim() && !String(b.bcc || '').trim()) {
+        return res.status(400).json({ error: '请至少填写一个收件人' });
+      }
+      let sid = draftId;
+      if (!sid) {
+        const draftsFolder = getFolderByType(req.user.id, 'drafts');
+        q.run(
+          `INSERT INTO messages(user_id, folder_id, message_id, in_reply_to, refs, from_name, from_addr, to_addrs, cc_addrs, bcc_addrs,
+             subject, body_text, body_html, snippet, size, is_draft, is_read, delivered_at, scheduled_at, send_status, send_error)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,1,?,?,'','')`,
+          req.user.id, draftsFolder.id, `<draft-${Date.now()}@sched>`, b.inReplyTo || '', b.references || '',
+          req.user.display_name, req.user.address,
+          b.to || '', b.cc || '', b.bcc || '', b.subject || '', b.text || '', b.html || '',
+          makeSnippet(b.text, b.html), (b.text || '').length + (b.html || '').length, now(), when
+        );
+        sid = q.get('SELECT last_insert_rowid() AS id').id;
+      } else {
+        q.run(
+          `UPDATE messages SET scheduled_at = ?, send_status = '', send_error = '', to_addrs = ?, cc_addrs = ?, bcc_addrs = ?,
+             subject = ?, body_text = ?, body_html = ?, snippet = ?, in_reply_to = COALESCE(NULLIF(?, ''), in_reply_to),
+             refs = COALESCE(NULLIF(?, ''), refs)
+           WHERE id = ? AND user_id = ?`,
+          when, b.to || '', b.cc || '', b.bcc || '', b.subject || '', b.text || '', b.html || '',
+          makeSnippet(b.text, b.html), b.inReplyTo || '', b.references || '', sid, req.user.id
+        );
+      }
+      // 附件挂到该草稿
+      if (b.attachmentDraftId && b.attachmentDraftId !== sid) {
+        q.run('UPDATE attachments SET message_id = ? WHERE message_id = ? AND user_id = ?', sid, b.attachmentDraftId, req.user.id);
+      }
+      const hasAtt = q.get('SELECT COUNT(*) AS c FROM attachments WHERE message_id = ?', sid).c > 0 ? 1 : 0;
+      q.run('UPDATE messages SET has_attachments = ? WHERE id = ?', hasAtt, sid);
+      logAudit(req, 'mail.schedule', `定时发送 subject="${b.subject}" at=${new Date(when).toISOString()}`);
+      return res.json({ scheduled: true, draftId: sid, scheduledAt: when });
     }
 
     // 立即发送：收集附件（草稿中已上传的）

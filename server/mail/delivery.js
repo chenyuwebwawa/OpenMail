@@ -4,6 +4,7 @@ import { parseMessage } from './spool.js';
 import { persistAttachment } from './storage.js';
 import { authenticate } from 'mailauth';
 import { scoreMail } from './antispam.js';
+import { extractSubscriptionMeta } from './subscriptions.js';
 import { q, now, audit } from '../db.js';
 import { config } from '../config.js';
 import {
@@ -37,9 +38,11 @@ export function resolveRcpt(address) {
 
 function metaFromParsed(parsed, { sender, helo, scoreObj, authStr, size }) {
   const addrOf = (p) => (p?.value || []).map(v => v.address || '').filter(Boolean).join(', ');
+  const fromAddr = parsed.from?.value?.[0]?.address || sender || '';
+  const sub = extractSubscriptionMeta(parsed, fromAddr);
   return {
     fromName: parsed.from?.value?.[0]?.name || '',
-    fromAddr: parsed.from?.value?.[0]?.address || sender || '',
+    fromAddr,
     toAddrs: addrOf(parsed.to),
     ccAddrs: addrOf(parsed.cc),
     bccAddrs: addrOf(parsed.bcc),
@@ -56,6 +59,10 @@ function metaFromParsed(parsed, { sender, helo, scoreObj, authStr, size }) {
     dmarcFailed: scoreObj.dmarcFailed,
     spamDetails: scoreObj.reasons,
     size: size || 0,
+    listUnsubscribe: sub.listUnsubscribe,
+    listUnsubscribePost: sub.listUnsubscribePost,
+    listId: sub.listId,
+    isSubscription: sub.isSubscription,
   };
 }
 

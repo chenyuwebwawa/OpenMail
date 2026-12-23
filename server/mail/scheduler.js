@@ -36,8 +36,8 @@ async function sendDueDrafts() {
       audit(user.id, user.address, 'mail.scheduled_send', `定时邮件已发出 subject="${draft.subject}"`);
     } catch (err) {
       console.error('[scheduler] 定时发送失败:', err.message);
-      q.run('UPDATE messages SET send_status = ?, send_error = ?, scheduled_at = ? WHERE id = ?',
-        'failed', err.message, Date.now() + 5 * 60 * 1000, draft.id);
+      q.run('UPDATE messages SET send_status = ?, send_error = ? WHERE id = ?',
+        'failed', String(err.message || err).slice(0, 500), draft.id);
     }
   }
 }

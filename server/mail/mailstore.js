@@ -155,8 +155,9 @@ export function storeMessage(userId, meta, attachments = [], opts = {}) {
     `INSERT INTO messages(user_id, folder_id, thread_id, uid, message_id, in_reply_to, refs,
        from_name, from_addr, to_addrs, cc_addrs, bcc_addrs, reply_to, subject, snippet,
        body_text, body_html, raw_eml, raw_path, size, is_read, is_starred, has_attachments,
-       spam_score, spam_reason, auth_results, delivered_at, scheduled_at, is_draft, send_status)
-     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+       spam_score, spam_reason, auth_results, delivered_at, scheduled_at, is_draft, send_status,
+       list_unsubscribe, list_unsubscribe_post, list_id, is_subscription)
+     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     userId, folderId, threadId, uid, meta.messageId || '', meta.inReplyTo || '', [].concat(meta.references || []).join(' '),
     meta.fromName || '', meta.fromAddr || '', meta.toAddrs || '', meta.ccAddrs || '', meta.bccAddrs || '',
     meta.replyTo || '', meta.subject || '', makeSnippet(meta.bodyText, meta.bodyHtml),
@@ -164,7 +165,8 @@ export function storeMessage(userId, meta, attachments = [], opts = {}) {
     filterRes.isRead || (opts.isRead ? 1 : 0), filterRes.isStarred || 0,
     attachments.length > 0 ? 1 : 0,
     score, reason === 'score' && meta.spamDetails ? 'score: ' + meta.spamDetails : reason, meta.authResults || '', ts, meta.scheduledAt || null,
-    opts.isDraft ? 1 : 0, opts.sendStatus || ''
+    opts.isDraft ? 1 : 0, opts.sendStatus || '',
+    meta.listUnsubscribe || '', meta.listUnsubscribePost || '', meta.listId || '', meta.isSubscription ? 1 : 0
   );
   const msgId = q.get('SELECT last_insert_rowid() AS id').id;
 
@@ -186,7 +188,8 @@ const listColumns = `m.id, m.user_id, m.folder_id, m.thread_id, m.uid, m.message
   m.is_read, m.is_starred, m.is_pinned, m.is_answered, m.is_forwarded, m.is_draft, m.has_attachments,
   m.spam_score, m.spam_reason, CASE WHEN m.auth_results LIKE '%undefined=undefined%'
     THEN 'unavailable' ELSE m.auth_results END AS auth_results,
-  m.delivered_at, m.scheduled_at, m.send_status, m.send_error`;
+  m.delivered_at, m.scheduled_at, m.send_status, m.send_error,
+  m.list_unsubscribe, m.list_unsubscribe_post, m.list_id, m.is_subscription`;
 
 export function listMessages(userId, folderId, { offset = 0, limit = 50, q: search = '', starred = false, unread = false, threadMode = false } = {}) {
   let sql = `SELECT ${listColumns} FROM messages m WHERE m.user_id = ? AND m.folder_id = ?`;
@@ -388,5 +391,17 @@ export function scheduledDue() {
      WHERE m.is_draft = 1 AND m.scheduled_at IS NOT NULL AND m.scheduled_at <= ? AND m.folder_id = (SELECT id FROM folders WHERE user_id = m.user_id AND type = 'drafts')
        AND m.send_status = ''`,
     now()
+  );
+}
+
+export function listScheduledMessages(userId) {
+  return q.all(
+    `SELECT ${listColumns}, m.bcc_addrs,
+       (SELECT COUNT(*) FROM attachments a WHERE a.message_id = m.id AND a.is_inline = 0) AS att_count
+     FROM messages m
+     WHERE m.user_id = ? AND m.is_draft = 1 AND m.scheduled_at IS NOT NULL
+       AND m.folder_id = (SELECT id FROM folders WHERE user_id = m.user_id AND type = 'drafts')
+     ORDER BY m.scheduled_at ASC, m.id DESC`,
+    userId
   );
 }
