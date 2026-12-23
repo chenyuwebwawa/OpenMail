@@ -11,7 +11,7 @@
   <img src="docs/screenshots/admin-dns.png" width="49%" alt="DNS configuration helper" />
 </p>
 
-[简体中文文档](README.zh-CN.md) · [OpenMail 1.3.0 release notes (中文)](CHANGELOG.md)
+[简体中文文档](README.zh-CN.md) · [OpenMail 1.4.0 release notes (中文)](CHANGELOG.md)
 
 ---
 
@@ -40,7 +40,7 @@ It is ideal for personal mail, small teams, homelabs, and as a readable codebase
 | Organization | Folders (system + custom), stars, unread filters, **drag & drop messages between folders** |
 | Threading | Conversations grouped by `References` / `In-Reply-To` / normalized subject |
 | Hygiene | One-click archive of read inbox mail, empty trash / junk |
-| **AI assistant** | OpenAI-compatible AI for inline translate (13 languages), analysis, smart replies, event extraction, phishing check, email Q&A, inbox digest, compose draft/polish/expand/shorten/grammar/subjects, and natural-language filter rules |
+| **AI assistant & anti-spam** | Admin-configured global OpenAI-compatible AI (inherited by all users with zero secret leakage) + per-user custom API override; AI anti-spam & phishing engine with fail-open timeout, stats, sandbox, and per-user opt-out; inline translate (13 languages), analysis, smart replies, event extraction, phishing check, email Q&A, inbox digest, compose writing/polishing, and natural-language filter rules |
 | **Email templates** | Save recurring mail as templates, **import HTML templates** (.html file or paste) or **generate them with AI**; one-click insert in the composer |
 
 ### Contacts

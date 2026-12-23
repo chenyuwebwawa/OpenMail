@@ -11,14 +11,31 @@ const ADMIN_SECTIONS = [
   { id: 'aliases', icon: 'at', label: 'admin.aliases' },
   { id: 'queue', icon: 'queue', label: 'admin.queue' },
   { id: 'blacklist', icon: 'ban', label: 'admin.blacklist' },
+  { id: 'ai', icon: 'sparkles', label: 'admin.ai' },
   { id: 'audit', icon: 'history', label: 'admin.audit' },
   { id: 'storage', icon: 'database', label: 'storage.title' },
   { id: 'update', icon: 'refresh', label: 'update.title', dot: true },
   { id: 'sys', icon: 'sliders', label: 'admin.sys' },
 ];
 
-export async function render(main) {
-  section = 'dashboard';
+const AI_PRESETS = [
+  { id: 'custom', baseUrl: '', model: '' },
+  { id: 'openai', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
+  { id: 'deepseek', baseUrl: 'https://api.deepseek.com', model: 'deepseek-chat' },
+  { id: 'moonshot', baseUrl: 'https://api.moonshot.cn/v1', model: 'moonshot-v1-8k' },
+  { id: 'glm', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4-flash' },
+  { id: 'ollama', baseUrl: 'http://localhost:11434/v1', model: 'llama3.2' },
+];
+function detectAiPreset(baseUrl) {
+  const u = String(baseUrl || '').trim().replace(/\/+$/, '').toLowerCase();
+  if (!u) return 'custom';
+  const hit = AI_PRESETS.find(p => p.id !== 'custom' && u === p.baseUrl.replace(/\/+$/, '').toLowerCase());
+  return hit ? hit.id : 'custom';
+}
+
+export async function render(main, route, params) {
+  section = ADMIN_SECTIONS.some(s => s.id === params) ? params : 'dashboard';
+  const initDef = ADMIN_SECTIONS.find(s => s.id === section) || ADMIN_SECTIONS[0];
   main.innerHTML = `
     <div class="page admin-page">
       <div class="page-head admin-head">
@@ -27,7 +44,7 @@ export async function render(main) {
           <div class="sub">${t('admin.sub')}</div>
         </div>
         <div class="admin-head-actions">
-          <button class="btn btn-sm admin-menu-trigger" id="adm-menu-btn" type="button">${icon('sliders')} <span id="adm-cur-label">${t('admin.dash')}</span> ${icon('chevronDown')}</button>
+          <button class="btn btn-sm admin-menu-trigger" id="adm-menu-btn" type="button">${icon('sliders')} <span id="adm-cur-label">${t(initDef.label)}</span> ${icon('chevronDown')}</button>
           <button class="btn btn-sm" id="adm-refresh" type="button">${icon('refresh')} <span>${t('admin.refresh')}</span></button>
         </div>
       </div>
@@ -86,7 +103,7 @@ function renderSection(switchSection) {
   const el = document.getElementById('adm-body');
   el.innerHTML = '<div class="spinner"></div>';
   ({ dashboard: dashView, users: usersView, domains: domainsView, aliases: aliasesView,
-     queue: queueView, blacklist: blView, audit: auditView, storage: storageView, update: updateView, sys: sysView }[section])(el, switchSection);
+     queue: queueView, blacklist: blView, ai: aiAdminView, audit: auditView, storage: storageView, update: updateView, sys: sysView }[section])(el, switchSection);
 }
 
 // ---------- 仪表盘 ----------
@@ -123,10 +140,11 @@ async function dashView(el, switchSection) {
       <div class="adm-quick-grid">
         <button type="button" class="aq-card" data-jump="users"><span class="aq-ic">${icon('users')}</span><b>${t('admin.users')}</b><span class="aq-meta">${s.users}</span></button>
         <button type="button" class="aq-card" data-jump="domains"><span class="aq-ic">${icon('globe')}</span><b>${t('admin.domains')}</b><span class="aq-meta">${s.domains}</span></button>
+        <button type="button" class="aq-card" data-jump="ai"><span class="aq-ic">${icon('sparkles')}</span><b>${t('admin.ai')}</b></button>
         <button type="button" class="aq-card" data-jump="queue"><span class="aq-ic">${icon('queue')}</span><b>${t('admin.queue')}</b><span class="aq-meta ${s.failed ? 'danger' : ''}">${s.queue}${s.failed ? ` / ${s.failed}!` : ''}</span></button>
         <button type="button" class="aq-card" data-jump="storage"><span class="aq-ic">${icon('database')}</span><b>${t('storage.title')}</b><span class="aq-meta">${fmtBytes(s.storage)}</span></button>
-        <button type="button" class="aq-card" data-jump="aliases"><span class="aq-ic">${icon('at')}</span><b>${t('admin.aliases')}</b></button>
         <button type="button" class="aq-card" data-jump="blacklist"><span class="aq-ic">${icon('ban')}</span><b>${t('admin.blacklist')}</b></button>
+        <button type="button" class="aq-card" data-jump="aliases"><span class="aq-ic">${icon('at')}</span><b>${t('admin.aliases')}</b></button>
         <button type="button" class="aq-card" data-jump="audit"><span class="aq-ic">${icon('history')}</span><b>${t('admin.audit')}</b></button>
         <button type="button" class="aq-card" data-jump="sys"><span class="aq-ic">${icon('sliders')}</span><b>${t('admin.sys')}</b></button>
       </div>
@@ -1064,5 +1082,255 @@ async function sysView(el) {
       });
       out.innerHTML = `${t('sys.logs_view')} ✓ (${r.lines.length} 行)`;
     } catch (e) { out.textContent = '✗ ' + e.message; }
+  });
+}
+
+// ---------- 全局 AI 助手配置与 AI 智能反垃圾 ----------
+async function aiAdminView(el) {
+  const r = await API.get('/admin/ai/config');
+  const c = r.config || {};
+  const st = r.stats || { scanned: 0, flagged: 0, phishing: 0, recent: [] };
+  const firstSetup = !c.baseUrl && !c.model && !c.hasKey;
+  const preset = detectAiPreset(c.baseUrl);
+  const globalActive = !!(c.hasKey && c.baseUrl && c.model && c.enabled);
+  const spamActive = !!(globalActive && c.antispamEnabled);
+
+  const globalBadge = globalActive
+    ? `<span class="badge badge-green">${t('ai.status_enabled')}</span>`
+    : c.hasKey
+      ? `<span class="badge badge-amber">${t('ai.status_configured_disabled')}</span>`
+      : `<span class="badge">${t('ai.status_not_configured')}</span>`;
+
+  const spamBadge = spamActive
+    ? `<span class="badge badge-green">${t('admin_ai.antispam_on')}</span>`
+    : `<span class="badge">${t('admin_ai.antispam_off')}</span>`;
+
+  const verdictBadge = (v) => {
+    const map = {
+      phishing: ['badge-red', t('admin_ai.verdict_phishing')],
+      spam: ['badge-amber', t('admin_ai.verdict_spam')],
+      promotion: ['badge-blue', t('admin_ai.verdict_promotion')],
+      ham: ['badge-green', t('admin_ai.verdict_ham')],
+    };
+    const [cls, lbl] = map[v] || ['', esc(v || '-')];
+    return `<span class="badge ${cls}">${lbl}</span>`;
+  };
+
+  el.innerHTML = `
+    <div class="card">
+      <div class="card-head"><h3>${icon('sparkles')} ${t('admin_ai.global_title')}</h3>${globalBadge}</div>
+      <div class="card-body">
+        <p style="font-size:12.5px;color:var(--text-2);margin-bottom:16px">${t('admin_ai.global_sub')}</p>
+        <div class="field"><label>${t('ai.provider')}</label>
+          <select class="input" id="ga-provider">${AI_PRESETS.map(p => `<option value="${p.id}" ${preset === p.id ? 'selected' : ''}>${t('ai.preset_' + p.id)}</option>`).join('')}</select>
+        </div>
+        <div class="field"><label>${t('ai.baseUrl')}</label>
+          <input class="input" id="ga-url" placeholder="${t('ai.baseUrlPh')}" value="${esc(c.baseUrl || '')}">
+          <div class="field-hint">${t('ai.baseUrlHint')}</div>
+        </div>
+        <div class="form-row">
+          <div class="field"><label>${t('ai.model')}</label>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <input class="input" id="ga-model" list="ga-models" placeholder="${t('ai.modelPh')}" value="${esc(c.model || '')}" style="flex:1;min-width:160px">
+              <button class="btn btn-sm" id="ga-models-btn" type="button">${icon('refresh')} ${t('ai.models_fetch')}</button>
+            </div>
+            <datalist id="ga-models"></datalist>
+            <div id="ga-models-out" class="field-hint" style="word-break:break-all"></div>
+          </div>
+          <div class="field"><label>${t('ai.apiKey')}${c.hasKey ? `（${esc(c.apiKeyMasked)}）` : ''}</label>
+            <input class="input" id="ga-key" type="password" placeholder="${c.hasKey ? t('ai.apiKeyKeep') : 'sk-...'}">
+            ${c.hasKey ? `<button class="btn btn-sm" id="ga-clear-key" type="button" style="margin-top:8px">${t('ai.clear_key')}</button>` : ''}
+          </div>
+        </div>
+        <div class="kv-row">
+          <div><div class="k">${t('admin_ai.enable_global')}</div><div class="d">${t('admin_ai.enable_global_d')}</div></div>
+          <label class="switch"><input type="checkbox" id="ga-enabled" ${c.enabled || firstSetup ? 'checked' : ''}><span class="slider"></span></label>
+        </div>
+        <div style="display:flex;gap:10px;margin-top:16px;flex-wrap:wrap;align-items:center">
+          <button class="btn btn-primary" id="ga-save" type="button">${t('ai.save')}</button>
+          <button class="btn" id="ga-test" type="button">${t('ai.test')}</button>
+          <span id="ga-test-out" style="font-size:12.5px;color:var(--text-3);word-break:break-all"></span>
+        </div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-top:16px">
+      <div class="card-head"><h3>${icon('shield')} ${t('admin_ai.antispam_title')}</h3>${spamBadge}</div>
+      <div class="card-body">
+        <p style="font-size:12.5px;color:var(--text-2);margin-bottom:14px">${t('admin_ai.antispam_sub')}</p>
+        <div class="kv-row">
+          <div><div class="k">${t('admin_ai.antispam_enable')}</div><div class="d">${t('admin_ai.antispam_enable_d')}</div></div>
+          <label class="switch"><input type="checkbox" id="ga-spam-en" ${c.antispamEnabled ? 'checked' : ''}><span class="slider"></span></label>
+        </div>
+        <div class="form-row" style="margin-top:14px">
+          <div class="field"><label for="ga-spam-mode">${t('admin_ai.antispam_mode')}</label>
+            <select class="input" id="ga-spam-mode">
+              <option value="balanced" ${c.antispamMode === 'balanced' ? 'selected' : ''}>${t('admin_ai.mode_balanced')}</option>
+              <option value="strict" ${c.antispamMode === 'strict' ? 'selected' : ''}>${t('admin_ai.mode_strict')}</option>
+              <option value="conservative" ${c.antispamMode === 'conservative' ? 'selected' : ''}>${t('admin_ai.mode_conservative')}</option>
+            </select>
+          </div>
+          <div class="field"><label for="ga-spam-timeout">${t('admin_ai.antispam_timeout')}</label>
+            <input class="input" id="ga-spam-timeout" type="number" min="3" max="30" step="1" value="${Math.round((c.antispamTimeoutMs || 12000) / 1000)}">
+            <div class="field-hint">${t('admin_ai.antispam_timeout_d')}</div>
+          </div>
+        </div>
+        <div class="kv-row">
+          <div><div class="k">${t('admin_ai.skip_trusted')}</div><div class="d">${t('admin_ai.skip_trusted_d')}</div></div>
+          <label class="switch"><input type="checkbox" id="ga-spam-skip" ${c.antispamSkipTrusted !== false ? 'checked' : ''}><span class="slider"></span></label>
+        </div>
+        <div style="margin-top:14px">
+          <button class="btn btn-primary" id="ga-spam-save" type="button">${t('admin_ai.antispam_save')}</button>
+        </div>
+
+        <div class="stat-grid ai-spam-kpis" style="margin-top:18px;margin-bottom:14px">
+          <div class="stat-card"><div class="label">${icon('sparkles')} ${t('admin_ai.stat_scanned')}</div><div class="value">${st.scanned}</div></div>
+          <div class="stat-card"><div class="label">${icon('ban')} ${t('admin_ai.stat_flagged')}</div><div class="value">${st.flagged}</div></div>
+          <div class="stat-card"><div class="label">${icon('alert')} ${t('admin_ai.stat_phishing')}</div><div class="value">${st.phishing}</div></div>
+        </div>
+
+        ${st.recent.length ? `<div class="table-wrap"><table class="table adm-table">
+          <thead><tr><th>${t('admin_ai.col_mail')}</th><th>${t('admin_ai.col_verdict')}</th><th>${t('admin_ai.col_delta')}</th><th>${t('admin_ai.col_reason')}</th><th>${t('audit.time')}</th></tr></thead>
+          <tbody>${st.recent.map(item => {
+            const ai = item.ai || {};
+            const delta = Number(ai.scoreDelta ?? 0);
+            const deltaStr = (delta >= 0 ? '+' : '') + delta.toFixed(1);
+            return `<tr>
+              <td class="m-primary"><div style="font-weight:600;word-break:break-word">${esc(item.subject || '(无主题)')}</div>
+                <div class="m-sub" style="font-size:11.5px;color:var(--text-3);word-break:break-all">${esc(item.from)} → ${esc(item.to)}</div></td>
+              <td data-label="${esc(t('admin_ai.col_verdict'))}">${verdictBadge(ai.verdict)} ${ai.confidence !== undefined ? `<span style="font-size:11.5px;color:var(--text-3)">${Math.round(ai.confidence * 100)}%</span>` : ''}</td>
+              <td data-label="${esc(t('admin_ai.col_delta'))}"><span class="badge ${delta >= 3 ? 'badge-red' : delta > 0 ? 'badge-amber' : 'badge-green'}">${deltaStr}</span></td>
+              <td data-label="${esc(t('admin_ai.col_reason'))}" class="m-wrap-text" style="max-width:260px;font-size:12px;color:var(--text-2)">${esc(ai.reason || '-')}</td>
+              <td data-label="${esc(t('audit.time'))}" style="font-size:12px;white-space:nowrap">${fmtFull(item.deliveredAt)}</td>
+            </tr>`;
+          }).join('')}</tbody>
+        </table></div>` : `<div class="field-hint" style="text-align:center;padding:12px 0">${t('admin_ai.recent_empty')}</div>`}
+      </div>
+    </div>
+
+    <div class="card" style="margin-top:16px">
+      <div class="card-head">
+        <h3>${icon('alert')} ${t('admin_ai.test_title')}</h3>
+        <button class="btn btn-sm" id="gat-sample" type="button">${t('admin_ai.test_sample')}</button>
+      </div>
+      <div class="card-body">
+        <p style="font-size:12.5px;color:var(--text-2);margin-bottom:12px">${t('admin_ai.test_sub')}</p>
+        <div class="form-row">
+          <div class="field"><label>${t('admin_ai.test_from')}</label><input class="input" id="gat-from" placeholder="security@fake-bank-verify.xyz"></div>
+          <div class="field"><label>${t('admin_ai.test_auth')}</label><input class="input" id="gat-auth" value="spf=fail dkim=none dmarc=fail"></div>
+        </div>
+        <div class="field"><label>${t('admin_ai.test_subject')}</label><input class="input" id="gat-subj" placeholder="${esc(t('admin_ai.test_subject_ph'))}"></div>
+        <div class="field"><label>${t('admin_ai.test_body')}</label><textarea class="input" id="gat-body" style="min-height:92px" placeholder="${esc(t('admin_ai.test_body_ph'))}"></textarea></div>
+        <button class="btn btn-primary" id="gat-run" type="button">${icon('sparkles')} ${t('admin_ai.test_run')}</button>
+        <div id="gat-out" style="margin-top:12px"></div>
+      </div>
+    </div>`;
+
+  const collectPayload = (keyValue) => ({
+    baseUrl: el.querySelector('#ga-url').value,
+    model: el.querySelector('#ga-model').value,
+    apiKey: keyValue === undefined ? el.querySelector('#ga-key').value : keyValue,
+    enabled: el.querySelector('#ga-enabled').checked,
+    antispamEnabled: el.querySelector('#ga-spam-en').checked,
+    antispamMode: el.querySelector('#ga-spam-mode').value,
+    antispamSkipTrusted: el.querySelector('#ga-spam-skip').checked,
+    antispamTimeoutMs: Math.min(30, Math.max(3, Number(el.querySelector('#ga-spam-timeout').value) || 12)) * 1000,
+  });
+
+  el.querySelector('#ga-provider').addEventListener('change', (e) => {
+    const p = AI_PRESETS.find(x => x.id === e.target.value);
+    if (!p || p.id === 'custom') return;
+    el.querySelector('#ga-url').value = p.baseUrl;
+    el.querySelector('#ga-model').value = p.model;
+  });
+
+  const saveAll = async () => {
+    try {
+      await API.put('/admin/ai/config', collectPayload());
+      toast(t('ai.saved'), 'ok');
+      renderSection();
+    } catch (e) { toast(e.message, 'err'); }
+  };
+  el.querySelector('#ga-save').addEventListener('click', saveAll);
+  el.querySelector('#ga-spam-save').addEventListener('click', saveAll);
+  el.querySelector('#ga-key').addEventListener('keydown', e => { if (e.key === 'Enter') saveAll(); });
+
+  el.querySelector('#ga-clear-key')?.addEventListener('click', async () => {
+    if (!confirm(t('ai.clear_confirm'))) return;
+    try {
+      await API.put('/admin/ai/config', collectPayload(null));
+      toast(t('ai.cleared'), 'ok');
+      renderSection();
+    } catch (e) { toast(e.message, 'err'); }
+  });
+
+  el.querySelector('#ga-models-btn').addEventListener('click', async () => {
+    const out = el.querySelector('#ga-models-out');
+    const btn = el.querySelector('#ga-models-btn');
+    out.textContent = t('ai.models_loading');
+    out.style.color = 'var(--text-3)';
+    btn.disabled = true;
+    try {
+      await API.put('/admin/ai/config', collectPayload());
+      const res = await API.get('/admin/ai/models');
+      const list = Array.isArray(res.models) ? res.models : [];
+      el.querySelector('#ga-models').innerHTML = list.map(id => `<option value="${esc(id)}"></option>`).join('');
+      out.textContent = t('ai.models_ok', { count: list.length });
+      out.style.color = 'var(--success)';
+    } catch (e) {
+      out.textContent = '✗ ' + t('ai.models_fail') + '：' + e.message;
+      out.style.color = 'var(--danger)';
+    } finally { btn.disabled = false; }
+  });
+
+  el.querySelector('#ga-test').addEventListener('click', async () => {
+    const out = el.querySelector('#ga-test-out');
+    out.textContent = t('ai.testing');
+    out.style.color = 'var(--text-3)';
+    try {
+      await API.put('/admin/ai/config', collectPayload());
+      const res = await API.post('/admin/ai/test');
+      out.textContent = `✓ ${t('ai.test_ok')} · ${res.model || ''} · ${t('ai.test_latency', { ms: res.latencyMs ?? 0 })} · ${t('ai.test_endpoint')}: ${res.endpoint || ''}`;
+      out.style.color = 'var(--success)';
+    } catch (e) {
+      out.textContent = '✗ ' + e.message;
+      out.style.color = 'var(--danger)';
+    }
+  });
+
+  el.querySelector('#gat-sample').addEventListener('click', () => {
+    el.querySelector('#gat-from').value = 'security-alert@paypa1-account-verify.xyz';
+    el.querySelector('#gat-auth').value = 'spf=fail dkim=none dmarc=fail';
+    el.querySelector('#gat-subj').value = '【紧急通知】您的账号异常即将冻结，请 24 小时内点击验证';
+    el.querySelector('#gat-body').value = '尊敬的用户：系统检测到您的账号在异地异常登录，如未在 24 小时内完成实名认证与密码核验，资金将被永久锁定。请立即访问 http://paypa1-account-verify.xyz/login 提交您的账号密码与验证码。';
+  });
+
+  el.querySelector('#gat-run').addEventListener('click', async () => {
+    const out = el.querySelector('#gat-out');
+    const btn = el.querySelector('#gat-run');
+    btn.disabled = true;
+    out.innerHTML = `<div class="field-hint">${t('ai.testing')}</div>`;
+    try {
+      const res = await API.post('/admin/ai/antispam-test', {
+        from: el.querySelector('#gat-from').value.trim(),
+        authResults: el.querySelector('#gat-auth').value.trim(),
+        subject: el.querySelector('#gat-subj').value.trim(),
+        text: el.querySelector('#gat-body').value.trim(),
+      });
+      const x = res.result || {};
+      const delta = Number(x.scoreDelta ?? 0);
+      out.innerHTML = `<div class="ai-antispam-result">
+        <div class="aar-head">
+          ${verdictBadge(x.verdict)}
+          <span class="badge ${delta >= 3 ? 'badge-red' : delta > 0 ? 'badge-amber' : 'badge-green'}">${t('admin_ai.col_delta')}: ${delta >= 0 ? '+' : ''}${delta.toFixed(1)}</span>
+          <span class="badge">${t('admin_ai.confidence')}: ${Math.round((x.confidence ?? 0) * 100)}%</span>
+          <span class="badge">${esc(x.category || '-')}</span>
+          <span style="font-size:12px;color:var(--text-3);margin-inline-start:auto">${esc(x.model || '')} · ${x.latencyMs ?? 0}ms</span>
+        </div>
+        <div class="aar-reason">${esc(x.reason || '-')}</div>
+      </div>`;
+    } catch (e) {
+      out.innerHTML = `<div style="color:var(--danger);font-size:12.5px">✗ ${esc(e.message)}</div>`;
+    } finally { btn.disabled = false; }
   });
 }

@@ -840,7 +840,14 @@ function renderRead() {
   const junk = folder?.type === 'junk';
   m.isJunk = junk;
   const reason = (m.spam_reason || '').split(':')[0];
-  const why = reason ? t('mail.reason_' + reason) : t('folder.junk');
+  const reasonDetail = (m.spam_reason || '').includes(':') ? m.spam_reason.slice(m.spam_reason.indexOf(':') + 1).trim() : '';
+  let aiSpam = null;
+  try { aiSpam = m.ai_spam_info ? JSON.parse(m.ai_spam_info) : null; } catch {}
+  const whyBase = reason ? t('mail.reason_' + reason) : t('folder.junk');
+  const why = reason === 'ai' && (aiSpam?.reason || reasonDetail)
+    ? `${whyBase}（${aiSpam?.reason || reasonDetail}）`
+    : whyBase;
+  const aiPhishingBanner = !junk && !isDraft && aiSpam && aiSpam.verdict === 'phishing';
   const scheduled = m.is_draft && !!m.scheduled_at;
   const idx = state.messages.findIndex(x => x.id === m.id);
   const prevMsg = idx > 0 ? state.messages[idx - 1] : null;
@@ -905,6 +912,7 @@ function renderRead() {
         </div>
       </div>
       ${!isDraft && m.auth_results ? `<div class="auth-line">${esc(authLabel(m.auth_results))}</div>` : ''}
+      ${aiPhishingBanner ? `<div class="junk-warn">${icon('shield')}<span>${esc(t('mail.ai_phish_warn', { reason: aiSpam.reason || '' }))}</span></div>` : ''}
       ${junk ? `<div class="junk-warn">${icon('alert')}<span>${esc(why)} · ${t('mail.junk_warn', { score: Number(m.spam_score).toFixed(1) })}</span></div>
         <button class="btn btn-sm" id="expand-junk" aria-expanded="false">${t('mail.expand')}</button>` : ''}
       <div id="mail-details" ${junk ? 'hidden' : ''}></div>
@@ -1231,7 +1239,7 @@ function openUnsubscribeModal(item, onDone) {
         </label>` : ''}
       ${u.httpUrl && !u.oneClick ? `
         <div class="field-hint" style="margin-top:12px">
-          <a href="${esc(u.httpUrl)}" target="_blank" rel="noopener noreferrer">${icon('external')} ${t('sub.open_link')}</a>
+          <a class="unsub-link" href="${esc(u.httpUrl)}" target="_blank" rel="noopener noreferrer">${icon('external')} <span>${t('sub.open_link')}</span></a>
         </div>` : ''}`,
     footer: `<button class="btn" data-close>${t('contacts.cancel')}</button><button class="btn btn-primary" id="u-go">${t('sub.confirm')}</button>`,
   });

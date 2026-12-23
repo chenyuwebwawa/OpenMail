@@ -123,7 +123,11 @@ const I = {
   queue: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><polyline points="3 6 4 7 6 5"/><polyline points="3 12 4 13 6 11"/><polyline points="3 18 4 19 6 17"/></svg>',
   at: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8"/></svg>',
 };
-export const icon = (name) => I[name] || '';
+export const icon = (name) => {
+  const svg = I[name];
+  if (!svg) return '';
+  return svg.replace('<svg ', '<svg class="om-icon" width="16" height="16" ');
+};
 
 // ---------- Logo ----------
 export const logoSvg = (size = 30) => `<svg class="logo-mark" width="${size}" height="${size}" viewBox="0 0 100 100"><rect width="100" height="100" rx="22" fill="#4f6ef7"/><path d="M22 32 L50 56 L78 32" stroke="white" stroke-width="9" fill="none" stroke-linecap="round" stroke-linejoin="round"/><rect x="22" y="30" width="56" height="40" rx="8" stroke="white" stroke-width="7" fill="none"/></svg>`;

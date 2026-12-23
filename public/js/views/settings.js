@@ -74,62 +74,165 @@ function detectAiPreset(baseUrl) {
 async function aiView(el) {
   const r = await API.get('/ai/config');
   const c = r.config || {};
-  // 首次配置（没有任何已存配置）时默认勾选「启用 AI 功能」，保存后即可直接使用
-  const firstSetup = !c.baseUrl && !c.model && !c.hasKey;
+  const g = c.global || {};
+  let selectedMode = c.mode === 'custom' ? 'custom' : 'global';
+  const firstCustom = !c.baseUrl && !c.model && !c.hasKey;
   const preset = detectAiPreset(c.baseUrl);
-  const badge = c.hasKey && c.enabled
-    ? `<span class="badge badge-green">${t('ai.status_enabled')}</span>`
-    : c.hasKey
-      ? `<span class="badge badge-amber">${t('ai.status_configured_disabled')}</span>`
-      : `<span class="badge">${t('ai.status_not_configured')}</span>`;
-  el.innerHTML = `
-    <div class="card"><div class="card-head"><h3>${icon('key')} ${t('ai.title')}</h3>${badge}
-    </div><div class="card-body">
-      <p style="font-size:12.5px;color:var(--text-2);margin-bottom:16px">${t('ai.sub')}</p>
-      <div class="field"><label>${t('ai.provider')}</label>
-        <select class="input" id="ai-provider">${AI_PRESETS.map(p => `<option value="${p.id}" ${preset === p.id ? 'selected' : ''}>${t('ai.preset_' + p.id)}</option>`).join('')}</select>
-      </div>
-      <div class="field"><label>${t('ai.baseUrl')}</label>
-        <input class="input" id="ai-url" placeholder="${t('ai.baseUrlPh')}" value="${esc(c.baseUrl || '')}">
-        <div style="font-size:12px;color:var(--text-3);margin-top:6px">${t('ai.baseUrlHint')}</div>
-      </div>
-      <div class="form-row">
-        <div class="field"><label>${t('ai.model')}</label>
-          <div style="display:flex;gap:8px">
-            <input class="input" id="ai-model" list="ai-models" placeholder="${t('ai.modelPh')}" value="${esc(c.model || '')}" style="flex:1">
-            <button class="btn btn-sm" id="ai-models-btn" type="button" title="${t('ai.models_fetch')}">${icon('refresh')} ${t('ai.models_fetch')}</button>
-          </div>
-          <datalist id="ai-models"></datalist>
-          <div id="ai-models-out" style="font-size:12px;color:var(--text-3);margin-top:6px;word-break:break-all"></div>
-        </div>
-        <div class="field"><label>${t('ai.apiKey')}${c.hasKey ? `（${esc(c.apiKeyMasked)}）` : ''}</label>
-          <input class="input" id="ai-key" type="password" placeholder="${c.hasKey ? t('ai.apiKeyKeep') : 'sk-...'}">
-          ${c.hasKey ? `<button class="btn btn-sm" id="ai-clear-key" type="button" style="margin-top:8px">${t('ai.clear_key')}</button>` : ''}
-        </div>
-      </div>
-      <div class="kv-row">
-        <div><div class="k">${t('ai.enabled')}</div><div class="d">${t('ai.enabled_hint')}</div></div>
-        <label class="switch"><input type="checkbox" id="ai-enabled" ${c.enabled || firstSetup ? 'checked' : ''}><span class="slider"></span></label>
-      </div>
-      <div style="display:flex;gap:10px;margin-top:16px;flex-wrap:wrap;align-items:center">
-        <button class="btn btn-primary" id="ai-save">${t('ai.save')}</button>
-        <button class="btn" id="ai-test">${t('ai.test')}</button>
-        <span id="ai-test-out" style="font-size:12.5px;color:var(--text-3);word-break:break-all"></span>
-      </div>
-      <div style="margin-top:18px;padding:14px 16px;background:var(--bg-hover);border-radius:9px;font-size:12px;color:var(--text-2);line-height:1.9">
-        <b>${t('ai.scenarios_all_title')}</b><br>
-        ${t('ai.write')} · ${t('ai.polish')}/${t('ai.expand')}/${t('ai.shorten')}/${t('ai.fix_grammar')} · ${t('ai.suggest_subjects')} · ${t('ai.translate')} · ${t('ai.analyze')} · ${t('ai.smart_replies')} · ${t('ai.extract_event')} · ${t('ai.security_check')} · ${t('ai.ask_btn')} · ${t('ai.digest_btn')} · ${t('filters.ai_gen')} · ${t('tpl.ai_gen')}<br>
-        ${t('ai.baseUrlHint')} · OpenAI / DeepSeek / Moonshot / GLM / Ollama（${esc('OpenAI-compatible')}）
-      </div>
-    </div></div>`;
+  const isAdmin = API.user?.role === 'admin';
 
-  const currentPayload = (keyValue) => ({
+  const statusBadge = c.effectiveReady
+    ? `<span class="badge badge-green">${c.effectiveSource === 'global' ? t('ai.status_using_global') : t('ai.status_using_custom')}</span>`
+    : selectedMode === 'global'
+      ? (g.configured ? `<span class="badge badge-amber">${t('ai.global_paused')}</span>` : `<span class="badge">${t('ai.global_unconfigured')}</span>`)
+      : (c.hasKey ? `<span class="badge badge-amber">${t('ai.status_configured_disabled')}</span>` : `<span class="badge">${t('ai.status_not_configured')}</span>`);
+
+  const globalStatusHtml = g.enabled
+    ? `<span class="ai-dot ok"></span> ${esc(t('ai.global_ready_model', { model: g.model }))}`
+    : g.configured
+      ? `<span class="ai-dot warn"></span> ${esc(t('ai.global_paused'))}`
+      : `<span class="ai-dot"></span> ${esc(t('ai.global_unconfigured'))}`;
+
+  const customStatusHtml = c.hasKey && c.enabled
+    ? `<span class="ai-dot ok"></span> ${esc(t('ai.custom_ready_model', { model: c.model || '-' }))}`
+    : c.hasKey
+      ? `<span class="ai-dot warn"></span> ${esc(t('ai.status_configured_disabled'))}`
+      : `<span class="ai-dot"></span> ${esc(t('ai.custom_not_set'))}`;
+
+  el.innerHTML = `
+    <div class="card">
+      <div class="card-head"><h3>${icon('sparkles')} ${t('ai.title')}</h3>${statusBadge}</div>
+      <div class="card-body">
+        <p style="font-size:12.5px;color:var(--text-2);margin-bottom:14px">${t('ai.sub')}</p>
+
+        <div class="ai-mode-grid" role="radiogroup" aria-label="${esc(t('ai.source_title'))}">
+          <button type="button" class="ai-mode-card ${selectedMode === 'global' ? 'active' : ''}" data-ai-mode="global" aria-pressed="${selectedMode === 'global'}">
+            <div class="amc-top">
+              <span class="amc-title">${icon('shield')} ${t('ai.mode_global')}</span>
+              <span class="badge badge-blue">${t('ai.recommended')}</span>
+            </div>
+            <div class="amc-desc">${t('ai.mode_global_d')}</div>
+            <div class="amc-status">${globalStatusHtml}</div>
+          </button>
+          <button type="button" class="ai-mode-card ${selectedMode === 'custom' ? 'active' : ''}" data-ai-mode="custom" aria-pressed="${selectedMode === 'custom'}">
+            <div class="amc-top">
+              <span class="amc-title">${icon('key')} ${t('ai.mode_custom')}</span>
+              ${c.mode === 'custom' ? `<span class="badge badge-green">${t('ai.in_use')}</span>` : ''}
+            </div>
+            <div class="amc-desc">${t('ai.mode_custom_d')}</div>
+            <div class="amc-status">${customStatusHtml}</div>
+          </button>
+        </div>
+
+        <div id="ai-global-panel" style="display:${selectedMode === 'global' ? 'block' : 'none'};margin-top:16px">
+          <div class="ai-global-box">
+            <div class="agb-info">
+              <div style="font-weight:600;margin-bottom:4px">${t('ai.global_panel_title')}</div>
+              <div style="font-size:12.5px;color:var(--text-2);line-height:1.6">
+                ${g.enabled
+                  ? esc(t('ai.global_panel_ready', { model: g.model }))
+                  : esc(t('ai.global_panel_empty'))}
+                ${g.antispamEnabled ? `<div style="margin-top:6px"><span class="badge badge-green">${t('ai.global_antispam_active')}</span></div>` : ''}
+              </div>
+            </div>
+            <div style="display:flex;gap:10px;margin-top:14px;flex-wrap:wrap;align-items:center">
+              <button class="btn btn-primary" id="ai-save-global" type="button">${t('ai.use_global_btn')}</button>
+              ${g.enabled ? `<button class="btn" id="ai-test-global" type="button">${t('ai.test')}</button>` : ''}
+              ${isAdmin ? `<button class="btn btn-ghost" id="ai-goto-admin" type="button">${icon('sliders')} ${t('ai.goto_admin')}</button>` : ''}
+              <span id="ai-global-out" style="font-size:12.5px;color:var(--text-3);word-break:break-all"></span>
+            </div>
+          </div>
+        </div>
+
+        <div id="ai-custom-panel" style="display:${selectedMode === 'custom' ? 'block' : 'none'};margin-top:16px">
+          <div class="field"><label>${t('ai.provider')}</label>
+            <select class="input" id="ai-provider">${AI_PRESETS.map(p => `<option value="${p.id}" ${preset === p.id ? 'selected' : ''}>${t('ai.preset_' + p.id)}</option>`).join('')}</select>
+          </div>
+          <div class="field"><label>${t('ai.baseUrl')}</label>
+            <input class="input" id="ai-url" placeholder="${t('ai.baseUrlPh')}" value="${esc(c.baseUrl || '')}">
+            <div class="field-hint">${t('ai.baseUrlHint')}</div>
+          </div>
+          <div class="form-row">
+            <div class="field"><label>${t('ai.model')}</label>
+              <div style="display:flex;gap:8px;flex-wrap:wrap">
+                <input class="input" id="ai-model" list="ai-models" placeholder="${t('ai.modelPh')}" value="${esc(c.model || '')}" style="flex:1;min-width:160px">
+                <button class="btn btn-sm" id="ai-models-btn" type="button" title="${t('ai.models_fetch')}">${icon('refresh')} ${t('ai.models_fetch')}</button>
+              </div>
+              <datalist id="ai-models"></datalist>
+              <div id="ai-models-out" class="field-hint" style="word-break:break-all"></div>
+            </div>
+            <div class="field"><label>${t('ai.apiKey')}${c.hasKey ? `（${esc(c.apiKeyMasked)}）` : ''}</label>
+              <input class="input" id="ai-key" type="password" placeholder="${c.hasKey ? t('ai.apiKeyKeep') : 'sk-...'}">
+              ${c.hasKey ? `<button class="btn btn-sm" id="ai-clear-key" type="button" style="margin-top:8px">${t('ai.clear_key')}</button>` : ''}
+            </div>
+          </div>
+          <div class="kv-row">
+            <div><div class="k">${t('ai.enabled')}</div><div class="d">${t('ai.enabled_hint')}</div></div>
+            <label class="switch"><input type="checkbox" id="ai-enabled" ${c.enabled || firstCustom ? 'checked' : ''}><span class="slider"></span></label>
+          </div>
+          <div style="display:flex;gap:10px;margin-top:16px;flex-wrap:wrap;align-items:center">
+            <button class="btn btn-primary" id="ai-save" type="button">${t('ai.save')}</button>
+            <button class="btn" id="ai-test" type="button">${t('ai.test')}</button>
+            <span id="ai-test-out" style="font-size:12.5px;color:var(--text-3);word-break:break-all"></span>
+          </div>
+        </div>
+
+        <div style="margin-top:18px;padding:14px 16px;background:var(--bg-hover);border-radius:9px;font-size:12px;color:var(--text-2);line-height:1.9">
+          <b>${t('ai.scenarios_all_title')}</b><br>
+          ${t('ai.write')} · ${t('ai.polish')}/${t('ai.expand')}/${t('ai.shorten')}/${t('ai.fix_grammar')} · ${t('ai.suggest_subjects')} · ${t('ai.translate')} · ${t('ai.analyze')} · ${t('ai.smart_replies')} · ${t('ai.extract_event')} · ${t('ai.security_check')} · ${t('ai.ask_btn')} · ${t('ai.digest_btn')} · ${t('filters.ai_gen')} · ${t('tpl.ai_gen')} · ${t('spam.ai_title')}<br>
+          ${t('ai.baseUrlHint')} · OpenAI / DeepSeek / Moonshot / GLM / Ollama（${esc('OpenAI-compatible')}）
+        </div>
+      </div>
+    </div>`;
+
+  const syncModeUI = () => {
+    el.querySelectorAll('[data-ai-mode]').forEach(btn => {
+      const active = btn.dataset.aiMode === selectedMode;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    });
+    el.querySelector('#ai-global-panel').style.display = selectedMode === 'global' ? 'block' : 'none';
+    el.querySelector('#ai-custom-panel').style.display = selectedMode === 'custom' ? 'block' : 'none';
+  };
+  el.querySelectorAll('[data-ai-mode]').forEach(btn => btn.addEventListener('click', () => {
+    selectedMode = btn.dataset.aiMode;
+    syncModeUI();
+  }));
+
+  el.querySelector('#ai-goto-admin')?.addEventListener('click', () => {
+    location.hash = '#/admin/ai';
+  });
+
+  el.querySelector('#ai-save-global').addEventListener('click', async () => {
+    try {
+      await API.put('/ai/config', { mode: 'global' });
+      toast(t('ai.saved_global'), 'ok');
+      renderSection();
+    } catch (e) { toast(e.message, 'err'); }
+  });
+
+  el.querySelector('#ai-test-global')?.addEventListener('click', async () => {
+    const out = el.querySelector('#ai-global-out');
+    out.textContent = t('ai.testing');
+    out.style.color = 'var(--text-3)';
+    try {
+      await API.put('/ai/config', { mode: 'global' });
+      const res = await API.post('/ai/test');
+      out.textContent = `✓ ${t('ai.test_ok')} · ${res.model || ''} · ${t('ai.test_latency', { ms: res.latencyMs ?? 0 })}`;
+      out.style.color = 'var(--success)';
+    } catch (e) {
+      out.textContent = '✗ ' + e.message;
+      out.style.color = 'var(--danger)';
+    }
+  });
+
+  const currentCustomPayload = (keyValue) => ({
+    mode: 'custom',
     baseUrl: el.querySelector('#ai-url').value,
     model: el.querySelector('#ai-model').value,
     apiKey: keyValue === undefined ? el.querySelector('#ai-key').value : keyValue,
     enabled: el.querySelector('#ai-enabled').checked,
   });
-  const saveConfig = () => API.put('/ai/config', currentPayload());
+  const saveCustomConfig = () => API.put('/ai/config', currentCustomPayload());
 
   // 选择预设：自动填入接口地址 + 模型（不碰 API Key）；custom 保持手动输入
   el.querySelector('#ai-provider').addEventListener('change', (e) => {
@@ -139,17 +242,17 @@ async function aiView(el) {
     el.querySelector('#ai-model').value = p.model;
   });
 
-  const save = async () => {
+  const saveCustom = async () => {
     try {
-      await saveConfig();
+      await saveCustomConfig();
       toast(t('ai.saved'), 'ok');
       renderSection();
     } catch (e) { toast(e.message, 'err'); }
   };
-  el.querySelector('#ai-save').addEventListener('click', save);
-  el.querySelector('#ai-key').addEventListener('keydown', e => { if (e.key === 'Enter') save(); });
+  el.querySelector('#ai-save').addEventListener('click', saveCustom);
+  el.querySelector('#ai-key').addEventListener('keydown', e => { if (e.key === 'Enter') saveCustom(); });
 
-  // 获取模型列表（保存当前配置后请求上游 /models，失败不阻止手动输入）
+  // 获取模型列表（仅测用户自定义配置）
   el.querySelector('#ai-models-btn').addEventListener('click', async () => {
     const out = el.querySelector('#ai-models-out');
     const btn = el.querySelector('#ai-models-btn');
@@ -157,8 +260,8 @@ async function aiView(el) {
     out.style.color = 'var(--text-3)';
     btn.disabled = true;
     try {
-      await saveConfig();
-      const res = await API.get('/ai/models');
+      await saveCustomConfig();
+      const res = await API.get('/ai/models?scope=custom');
       const list = Array.isArray(res.models) ? res.models : [];
       el.querySelector('#ai-models').innerHTML = list.map(id => `<option value="${esc(id)}"></option>`).join('');
       out.textContent = t('ai.models_ok', { count: list.length });
@@ -171,13 +274,13 @@ async function aiView(el) {
     }
   });
 
-  // 清除已保存的 Key（apiKey: null）
+  // 清除已保存的个人 Key（apiKey: null）
   const clearBtn = el.querySelector('#ai-clear-key');
   if (clearBtn) {
     clearBtn.addEventListener('click', async () => {
       if (!confirm(t('ai.clear_confirm'))) return;
       try {
-        await API.put('/ai/config', currentPayload(null));
+        await API.put('/ai/config', currentCustomPayload(null));
         toast(t('ai.cleared'), 'ok');
         renderSection();
       } catch (e) { toast(e.message, 'err'); }
@@ -189,9 +292,8 @@ async function aiView(el) {
     out.textContent = t('ai.testing');
     out.style.color = 'var(--text-3)';
     try {
-      // 先保存再测试，保证测的是当前填写内容（未启用时也可测试，便于排查）
-      await saveConfig();
-      const res = await API.post('/ai/test');
+      await saveCustomConfig();
+      const res = await API.post('/ai/test', { mode: 'custom' });
       out.textContent = `✓ ${t('ai.test_ok')} · ${res.model || ''} · ${t('ai.test_latency', { ms: res.latencyMs ?? 0 })} · ${t('ai.test_endpoint')}: ${res.endpoint || ''}`;
       out.style.color = 'var(--success)';
     } catch (e) {
@@ -772,6 +874,17 @@ async function blacklistView(el) {
         </div>
         <p class="field-hint">${t(r.enabled ? 'spam.hint' : 'spam.disabled')}</p>
         <p class="field-hint">${t('spam.rules')}</p>
+        <div class="kv-row" style="margin-top:12px">
+          <div>
+            <div class="k" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">${icon('sparkles')} ${t('spam.ai_title')}
+              <span class="badge ${r.globalAiAntispam ? 'badge-green' : ''}">${r.globalAiAntispam ? t('admin_ai.antispam_on') : t('admin_ai.antispam_off')}</span>
+            </div>
+            <div class="d">${r.globalAiAntispam
+              ? esc(t('spam.ai_on_desc', { model: r.globalAiModel || 'AI', mode: t('admin_ai.mode_' + (r.globalAiAntispamMode || 'balanced')) }))
+              : esc(t('spam.ai_off_desc'))}</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="spam-ai-en" ${r.aiSpamEnabled ? 'checked' : ''} ${r.enabled ? '' : 'disabled'}><span class="slider"></span></label>
+        </div>
       </div>
     </div>
     ${list('/blacklist', 'blacklist.card', r.blocked)}
@@ -785,6 +898,16 @@ async function blacklistView(el) {
       toast(t('sys.saved'), 'ok');
     } catch (err) { select.value = r.level; toast(err.message, 'err'); }
     finally { select.disabled = false; }
+  };
+  el.querySelector('#spam-ai-en').onchange = async e => {
+    const chk = e.target;
+    chk.disabled = true;
+    try {
+      await API.put('/antispam', { aiSpamEnabled: chk.checked });
+      r.aiSpamEnabled = chk.checked;
+      toast(t('sys.saved'), 'ok');
+    } catch (err) { chk.checked = r.aiSpamEnabled; toast(err.message, 'err'); }
+    finally { chk.disabled = false; }
   };
   el.querySelectorAll('[data-path]').forEach(form => form.onsubmit = async e => {
     e.preventDefault();

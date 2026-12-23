@@ -106,6 +106,24 @@ function startMockAiServer() {
   const htmlTemplate = '<!DOCTYPE html><html><head><title>AI 模板</title></head><body><table><tr><td>mock</td></tr></table></body></html>';
   function replyFor(body) {
     const joined = JSON.stringify(body.messages || []).toLowerCase();
+    if (joined.includes('anti-spam & phishing classifier')) {
+      if (joined.includes('paypa1') || joined.includes('账号异常') || joined.includes('phish-demo')) {
+        return JSON.stringify({
+          verdict: 'phishing',
+          confidence: 0.96,
+          score_delta: 6.5,
+          category: 'phishing',
+          reason: '疑似伪造品牌安全警告并诱导点击钓鱼链接',
+        });
+      }
+      return JSON.stringify({
+        verdict: 'ham',
+        confidence: 0.93,
+        score_delta: -1.0,
+        category: 'normal',
+        reason: '正常日常往来邮件',
+      });
+    }
     if (joined.includes('email analysis assistant')) {
       return JSON.stringify({ summary: 'Mock 摘要', key_points: ['要点一', '要点二'], sentiment: 'neutral', action_items: ['回复确认'], suggested_reply_hint: '建议礼貌回复' });
     }
@@ -159,6 +177,9 @@ function startMockAiServer() {
         }
         if (body?.model === 'thinking-model') {
           return send(200, { choices: [{ message: { role: 'assistant', content: '', reasoning_content: '先分析用户意图…' }, finish_reason: 'length' }] });
+        }
+        if (JSON.stringify(body?.messages || []).includes('[FAIL_OPEN_TEST]')) {
+          return send(500, { error: { message: 'simulated upstream outage for fail-open test' } });
         }
         return send(200, { choices: [{ message: { role: 'assistant', content: replyFor(body || {}) }, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } });
       }
@@ -747,6 +768,159 @@ async function main() {
   ok('恢复订阅 (/resubscribe)', doResub.status === 200 && doResub.json.ok === true);
   const doPurge = await api('POST', '/api/subscriptions/purge', { token: tokA, body: { senderAddr: 'newsletter@digest-demo.org' } });
   ok('批量清理订阅历史邮件 (/purge)', doPurge.status === 200 && doPurge.json.moved >= 1, JSON.stringify(doPurge.json));
+
+  console.log('\n== 21. 管理员全局 AI 配置、用户覆盖权限与 AI 智能反垃圾 ==');
+  if (!tokAdmin16) {
+    console.log('  (跳过：未获取管理员 token)');
+  } else {
+    const ADMIN_AI_KEY = 'sk-admin-global-secret-999999999';
+    const noAdminAi = await api('GET', '/api/admin/ai/config', { token: tokB });
+    ok('普通用户禁止访问管理员全局 AI 配置 (403)', noAdminAi.status === 403);
+
+    const setGlobalAi = await api('PUT', '/api/admin/ai/config', {
+      token: tokAdmin16,
+      body: {
+        baseUrl: MOCK_AI_BASE,
+        model: 'mock-global-gpt',
+        apiKey: ADMIN_AI_KEY,
+        enabled: true,
+        antispamEnabled: true,
+        antispamMode: 'balanced',
+        antispamSkipTrusted: true,
+        antispamTimeoutMs: 8000,
+      },
+    });
+    ok('管理员保存全局 AI 与反垃圾配置', setGlobalAi.status === 200 && setGlobalAi.json.config?.enabled === true && setGlobalAi.json.config?.antispamEnabled === true, JSON.stringify(setGlobalAi.json));
+
+    const testGlobalAi = await api('POST', '/api/admin/ai/test', { token: tokAdmin16 });
+    ok('管理员全局 AI 连通性测试', testGlobalAi.status === 200 && testGlobalAi.json.ok === true && testGlobalAi.json.model === 'mock-global-gpt', JSON.stringify(testGlobalAi.json));
+
+    const globalModels = await api('GET', '/api/admin/ai/models', { token: tokAdmin16 });
+    ok('管理员拉取全局 AI 模型列表', globalModels.status === 200 && Array.isArray(globalModels.json.models) && globalModels.json.models.includes('mock-gpt'));
+
+    // 普通用户 bob 默认沿用管理员全局配置，且不能泄露管理员密钥或接口地址
+    const bobAiCfg = await api('GET', '/api/ai/config', { token: tokB });
+    const bobCfgText = JSON.stringify(bobAiCfg.json);
+    ok('普通用户默认沿用管理员全局配置且不泄露管理员密钥/地址',
+      bobAiCfg.status === 200
+      && bobAiCfg.json.config?.mode === 'global'
+      && bobAiCfg.json.config?.effectiveSource === 'global'
+      && bobAiCfg.json.config?.effectiveReady === true
+      && bobAiCfg.json.config?.effectiveModel === 'mock-global-gpt'
+      && !bobCfgText.includes(ADMIN_AI_KEY)
+      && !bobCfgText.includes('sk-admin')
+      && !bobCfgText.includes(MOCK_AI_BASE),
+      bobCfgText);
+
+    const bobChat = await api('POST', '/api/ai/chat', { token: tokB, body: { messages: [{ role: 'user', content: 'hi global' }] } });
+    ok('普通用户直接使用管理员全局 AI 对话成功',
+      bobChat.status === 200 && bobChat.json.reply === 'OK'
+      && mockAi.state.lastRequest?.auth === `Bearer ${ADMIN_AI_KEY}`
+      && mockAi.state.lastRequest?.body?.model === 'mock-global-gpt',
+      JSON.stringify({ status: bobChat.status, lastReq: mockAi.state.lastRequest }));
+
+    const bobTest = await api('POST', '/api/ai/test', { token: tokB });
+    ok('普通用户测试全局 AI 连接且隐藏内部端点', bobTest.status === 200 && bobTest.json.source === 'global' && !String(bobTest.json.endpoint).includes('127.0.0.1'), JSON.stringify(bobTest.json));
+
+    // 用户 alice 保留个人自定义 API 覆盖权利，可自由在 custom / global 间切换
+    const aliceKeepCustom = await api('POST', '/api/ai/chat', { token: tokA, body: { messages: [{ role: 'user', content: 'hi custom' }] } });
+    ok('已配置个人 API 的用户继续优先使用自己的密钥',
+      aliceKeepCustom.status === 200 && mockAi.state.lastRequest?.auth === `Bearer ${MOCK_AI_KEY}`,
+      mockAi.state.lastRequest?.auth);
+
+    const aliceToGlobal = await api('PUT', '/api/ai/config', { token: tokA, body: { mode: 'global' } });
+    const aliceChatGlobal = await api('POST', '/api/ai/chat', { token: tokA, body: { messages: [{ role: 'user', content: 'switch global' }] } });
+    ok('用户切换为沿用管理员配置后改用全局密钥',
+      aliceToGlobal.status === 200 && aliceChatGlobal.status === 200 && mockAi.state.lastRequest?.auth === `Bearer ${ADMIN_AI_KEY}`);
+
+    const aliceBackCustom = await api('PUT', '/api/ai/config', { token: tokA, body: { mode: 'custom' } });
+    const aliceChatCustom2 = await api('POST', '/api/ai/chat', { token: tokA, body: { messages: [{ role: 'user', content: 'back custom' }] } });
+    ok('用户切回自定义模式仍保留原个人密钥',
+      aliceBackCustom.status === 200 && aliceChatCustom2.status === 200 && mockAi.state.lastRequest?.auth === `Bearer ${MOCK_AI_KEY}`);
+
+    // 管理员在线测试 AI 反垃圾沙盒
+    const spamSandbox = await api('POST', '/api/admin/ai/antispam-test', {
+      token: tokAdmin16,
+      body: { from: 'alert@paypa1-verify.xyz', subject: '【紧急】账号异常即将冻结', text: '请立即点击 http://paypa1-verify.xyz 验证密码' },
+    });
+    ok('管理员在线测试 AI 反垃圾识别钓鱼邮件',
+      spamSandbox.status === 200 && spamSandbox.json.result?.verdict === 'phishing' && spamSandbox.json.result?.scoreDelta >= 5,
+      JSON.stringify(spamSandbox.json));
+
+    // 入站 MX 钓鱼邮件（不触发关键词规则，仅靠 AI 反垃圾拦入垃圾邮件箱）
+    const phishRaw = [
+      'From: Account Notice <alert@phish-demo.example>',
+      'To: bob@localhost',
+      'Subject: 账号异常核验提醒',
+      'Message-ID: <phish-ai-1@phish-demo.example>',
+      'Date: ' + new Date().toUTCString(),
+      'MIME-Version: 1.0',
+      'Content-Type: text/plain; charset=UTF-8',
+      '',
+      '您好，检测到账号异常，请尽快前往 paypa1-check.example 核对资料。',
+    ].join('\r\n');
+    await sendRawSmtp({ port: SMTP_PORT, from: 'alert@phish-demo.example', to: 'bob@localhost', data: phishRaw });
+    const bobFolders = (await api('GET', '/api/folders', { token: tokB })).json.folders || [];
+    const bobJunkId = bobFolders.find(f => f.type === 'junk')?.id;
+    const bobInboxId = bobFolders.find(f => f.type === 'inbox')?.id;
+    let phishMsg = null;
+    await until(async () => {
+      const jl = await api('GET', `/api/messages?folderId=${bobJunkId}`, { token: tokB });
+      phishMsg = (jl.json.messages || []).find(m => m.subject === '账号异常核验提醒');
+      return !!phishMsg;
+    }, 8000);
+    ok('AI 反垃圾成功将入站钓鱼邮件拦入垃圾邮件并记录理由',
+      !!phishMsg && String(phishMsg.spam_reason).startsWith('ai:') && String(phishMsg.ai_spam_info).includes('"verdict":"phishing"'),
+      JSON.stringify(phishMsg));
+
+    const aiAdminAfter = await api('GET', '/api/admin/ai/config', { token: tokAdmin16 });
+    ok('管理后台统计正确记录 AI 扫描/拦截/钓鱼数',
+      aiAdminAfter.json.stats?.scanned >= 1 && aiAdminAfter.json.stats?.flagged >= 1 && aiAdminAfter.json.stats?.phishing >= 1,
+      JSON.stringify(aiAdminAfter.json.stats));
+
+    // 用户关闭个人 AI 反垃圾开关后，同类邮件绕过 AI 加分进入收件箱
+    const optOut = await api('PUT', '/api/antispam', { token: tokB, body: { aiSpamEnabled: false } });
+    const asInfo = await api('GET', '/api/antispam', { token: tokB });
+    ok('用户可单独关闭个人 AI 智能反垃圾', optOut.status === 200 && asInfo.json.aiSpamEnabled === false && asInfo.json.globalAiAntispam === true);
+
+    const phishRaw2 = [
+      'From: Account Notice <alert2@phish-demo.example>',
+      'To: bob@localhost',
+      'Subject: 账号异常核验提醒二',
+      'Message-ID: <phish-ai-2@phish-demo.example>',
+      'Date: ' + new Date().toUTCString(),
+      'MIME-Version: 1.0',
+      'Content-Type: text/plain; charset=UTF-8',
+      '',
+      '您好，检测到账号异常，请尽快前往 paypa1-check.example 核对资料。',
+    ].join('\r\n');
+    await sendRawSmtp({ port: SMTP_PORT, from: 'alert2@phish-demo.example', to: 'bob@localhost', data: phishRaw2 });
+    const inInboxAfterOptOut = await until(async () => {
+      const il = await api('GET', `/api/messages?folderId=${bobInboxId}`, { token: tokB });
+      return (il.json.messages || []).some(m => m.subject === '账号异常核验提醒二');
+    }, 8000);
+    ok('关闭个人 AI 反垃圾后不叠加 AI 分数（正常进入收件箱）', inInboxAfterOptOut);
+    await api('PUT', '/api/antispam', { token: tokB, body: { aiSpamEnabled: true } });
+
+    // AI 上游故障时自动降级放行（Fail-open），绝不丢失入站邮件
+    const failOpenRaw = [
+      'From: Partner <partner@normal-co.example>',
+      'To: bob@localhost',
+      'Subject: [FAIL_OPEN_TEST] 合同确认',
+      'Message-ID: <fail-open-1@normal-co.example>',
+      'Date: ' + new Date().toUTCString(),
+      'MIME-Version: 1.0',
+      'Content-Type: text/plain; charset=UTF-8',
+      '',
+      '你好，请查收今天的合作确认函。',
+    ].join('\r\n');
+    await sendRawSmtp({ port: SMTP_PORT, from: 'partner@normal-co.example', to: 'bob@localhost', data: failOpenRaw });
+    const failOpenDelivered = await until(async () => {
+      const il = await api('GET', `/api/messages?folderId=${bobInboxId}`, { token: tokB });
+      return (il.json.messages || []).some(m => m.subject === '[FAIL_OPEN_TEST] 合同确认');
+    }, 8000);
+    ok('AI 服务异常时自动降级放行不丢信 (Fail-Open)', failOpenDelivered);
+  }
 
   console.log('\n' + '='.repeat(50));
   console.log(`结果: ${passed} 通过, ${failed} 失败`);

@@ -67,18 +67,34 @@ export function spamThreshold(level) {
 }
 
 // 只决定当前收件人的去向，不修改共用的邮件或认证分数。
-export function junkReason(userId, meta, filter) {
+export function evaluateRecipientSpam(userId, meta, filter) {
+  const baseScore = Number(meta.spamScore ?? 0);
   const addr = String(meta.fromAddr || '').trim().toLowerCase();
   const domain = addr.slice(addr.lastIndexOf('@') + 1);
   const blocks = q.all('SELECT user_id, pattern FROM blacklist WHERE (user_id IS NULL OR user_id = ?) AND pattern IN (?, ?, ?)',
     userId, addr, domain, '@' + domain);
-  if (blocks.some(b => b.user_id === null)) return 'global';
-  if (filter.isJunk) return 'filter';
+  if (blocks.some(b => b.user_id === null)) return { reason: 'global', effectiveScore: baseScore };
+  if (filter.isJunk) return { reason: 'filter', effectiveScore: baseScore };
   const allowed = q.all('SELECT pattern FROM trusted_senders WHERE user_id = ? AND pattern IN (?, ?)', userId, addr, domain);
-  if (blocks.some(b => b.pattern === addr)) return 'blocked';
+  if (blocks.some(b => b.pattern === addr)) return { reason: 'blocked', effectiveScore: baseScore };
   const trust = !meta.dmarcFailed && allowed.length > 0;
-  if (blocks.length && !(trust && allowed.some(a => a.pattern === addr))) return 'blocked';
-  if (trust || !config.antispam.enabled || meta.authResults === 'outgoing' || meta.authResults === 'submission-auth') return '';
-  const level = q.get('SELECT spam_level FROM users WHERE id = ?', userId).spam_level;
-  return meta.spamScore >= spamThreshold(level) ? 'score' : '';
+  if (blocks.length && !(trust && allowed.some(a => a.pattern === addr))) return { reason: 'blocked', effectiveScore: baseScore };
+  if (trust || !config.antispam.enabled || meta.authResults === 'outgoing' || meta.authResults === 'submission-auth') {
+    return { reason: '', effectiveScore: baseScore };
+  }
+  const userRow = q.get('SELECT spam_level, ai_spam_enabled FROM users WHERE id = ?', userId);
+  const level = userRow?.spam_level || 'normal';
+  const aiEnabled = userRow ? userRow.ai_spam_enabled !== 0 : true;
+  const aiDelta = aiEnabled && meta.aiSpam && Number.isFinite(meta.aiSpam.scoreDelta) ? meta.aiSpam.scoreDelta : 0;
+  const effectiveScore = Math.max(0, Number((baseScore + aiDelta).toFixed(2)));
+  const threshold = spamThreshold(level);
+  if (effectiveScore >= threshold) {
+    const aiTriggered = aiDelta > 0 && (baseScore < threshold || meta.aiSpam?.verdict === 'phishing' || meta.aiSpam?.verdict === 'spam');
+    return { reason: aiTriggered ? 'ai' : 'score', effectiveScore };
+  }
+  return { reason: '', effectiveScore };
+}
+
+export function junkReason(userId, meta, filter) {
+  return evaluateRecipientSpam(userId, meta, filter).reason;
 }

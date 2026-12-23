@@ -5,7 +5,7 @@ import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { db, q, now } from '../db.js';
 import { config } from '../config.js';
-import { junkReason, normalizePattern, setSenderRule } from './antispam.js';
+import { evaluateRecipientSpam, normalizePattern, setSenderRule } from './antispam.js';
 
 // 邮件事件总线（IMAP IDLE 等实时通知用）
 export const mailEvents = new EventEmitter();
@@ -138,13 +138,21 @@ export function storeMessage(userId, meta, attachments = [], opts = {}) {
     ? { folderId: null, isRead: 0, isStarred: 0, isJunk: 0 }
     : applyUserFilters(userId, meta);
 
-  const reason = opts.skipFilters || opts.folderId || opts.isDraft ? '' : junkReason(userId, meta, filterRes);
+  const spamEval = opts.skipFilters || opts.folderId || opts.isDraft
+    ? { reason: '', effectiveScore: meta.spamScore ?? 0 }
+    : evaluateRecipientSpam(userId, meta, filterRes);
+  const reason = spamEval.reason;
   const folderId = opts.isDraft ? getFolderByType(userId, 'drafts').id
     : reason ? getFolderByType(userId, 'junk').id
     : opts.folderId || filterRes.folderId || getFolderByType(userId, opts.folderType || 'inbox').id;
 
   const threadId = opts.noThread ? null : resolveThread(userId, meta);
-  const score = meta.spamScore ?? 0;
+  const score = spamEval.effectiveScore ?? (meta.spamScore ?? 0);
+  const aiReasonDetail = meta.aiSpam?.reason || meta.aiSpam?.verdict || '';
+  const spamReasonText = reason === 'ai'
+    ? ('ai: ' + [aiReasonDetail, meta.spamDetails].filter(Boolean).join(' · '))
+    : (reason === 'score' && meta.spamDetails ? 'score: ' + meta.spamDetails : reason);
+  const aiSpamInfo = meta.aiSpamInfo || (meta.aiSpam ? JSON.stringify(meta.aiSpam) : '');
 
   const ts = meta.date || now();
   // 分配文件夹内递增 UID（IMAP 用）
@@ -155,16 +163,16 @@ export function storeMessage(userId, meta, attachments = [], opts = {}) {
     `INSERT INTO messages(user_id, folder_id, thread_id, uid, message_id, in_reply_to, refs,
        from_name, from_addr, to_addrs, cc_addrs, bcc_addrs, reply_to, subject, snippet,
        body_text, body_html, raw_eml, raw_path, size, is_read, is_starred, has_attachments,
-       spam_score, spam_reason, auth_results, delivered_at, scheduled_at, is_draft, send_status,
+       spam_score, spam_reason, ai_spam_info, auth_results, delivered_at, scheduled_at, is_draft, send_status,
        list_unsubscribe, list_unsubscribe_post, list_id, is_subscription)
-     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     userId, folderId, threadId, uid, meta.messageId || '', meta.inReplyTo || '', [].concat(meta.references || []).join(' '),
     meta.fromName || '', meta.fromAddr || '', meta.toAddrs || '', meta.ccAddrs || '', meta.bccAddrs || '',
     meta.replyTo || '', meta.subject || '', makeSnippet(meta.bodyText, meta.bodyHtml),
     meta.bodyText || '', meta.bodyHtml || '', opts.rawEml || meta.rawEml || null, opts.rawPath || null, meta.size || 0,
     filterRes.isRead || (opts.isRead ? 1 : 0), filterRes.isStarred || 0,
     attachments.length > 0 ? 1 : 0,
-    score, reason === 'score' && meta.spamDetails ? 'score: ' + meta.spamDetails : reason, meta.authResults || '', ts, meta.scheduledAt || null,
+    score, spamReasonText, aiSpamInfo, meta.authResults || '', ts, meta.scheduledAt || null,
     opts.isDraft ? 1 : 0, opts.sendStatus || '',
     meta.listUnsubscribe || '', meta.listUnsubscribePost || '', meta.listId || '', meta.isSubscription ? 1 : 0
   );
@@ -186,7 +194,7 @@ export function storeMessage(userId, meta, attachments = [], opts = {}) {
 const listColumns = `m.id, m.user_id, m.folder_id, m.thread_id, m.uid, m.message_id,
   m.from_name, m.from_addr, m.to_addrs, m.cc_addrs, m.subject, m.snippet, m.size,
   m.is_read, m.is_starred, m.is_pinned, m.is_answered, m.is_forwarded, m.is_draft, m.has_attachments,
-  m.spam_score, m.spam_reason, CASE WHEN m.auth_results LIKE '%undefined=undefined%'
+  m.spam_score, m.spam_reason, m.ai_spam_info, CASE WHEN m.auth_results LIKE '%undefined=undefined%'
     THEN 'unavailable' ELSE m.auth_results END AS auth_results,
   m.delivered_at, m.scheduled_at, m.send_status, m.send_error,
   m.list_unsubscribe, m.list_unsubscribe_post, m.list_id, m.is_subscription`;

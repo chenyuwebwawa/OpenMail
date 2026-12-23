@@ -242,6 +242,7 @@ CREATE TABLE IF NOT EXISTS templates (
 
 CREATE TABLE IF NOT EXISTS ai_configs (
   user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  mode TEXT NOT NULL DEFAULT 'global',  -- global（沿用管理员配置）/ custom（个人自定义）
   base_url TEXT DEFAULT '',       -- OpenAI 兼容地址，如 https://api.openai.com/v1
   model TEXT DEFAULT '',
   api_key_enc TEXT DEFAULT '',    -- AES-256-GCM 加密存储
@@ -322,8 +323,18 @@ function migrate() {
   if (!cols('users').includes('spam_level')) {
     db.exec("ALTER TABLE users ADD COLUMN spam_level TEXT NOT NULL DEFAULT 'normal'");
   }
+  if (!cols('users').includes('ai_spam_enabled')) {
+    db.exec('ALTER TABLE users ADD COLUMN ai_spam_enabled INTEGER NOT NULL DEFAULT 1');
+  }
   if (!cols('messages').includes('spam_reason')) {
     db.exec("ALTER TABLE messages ADD COLUMN spam_reason TEXT NOT NULL DEFAULT ''");
+  }
+  if (!cols('messages').includes('ai_spam_info')) {
+    db.exec("ALTER TABLE messages ADD COLUMN ai_spam_info TEXT NOT NULL DEFAULT ''");
+  }
+  if (!cols('ai_configs').includes('mode')) {
+    db.exec("ALTER TABLE ai_configs ADD COLUMN mode TEXT NOT NULL DEFAULT 'global'");
+    db.exec("UPDATE ai_configs SET mode = 'custom' WHERE base_url != '' OR api_key_enc != ''");
   }
   if (!cols('messages').includes('is_pinned')) {
     db.exec('ALTER TABLE messages ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0');

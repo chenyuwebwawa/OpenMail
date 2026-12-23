@@ -19,6 +19,11 @@ import { checkUpdates, requestUpdate } from '../update.js';
 import { smtpMaxBytes, MiB, defaultQuotaMB, validQuota } from '../mail/limits.js';
 import { sendMessage } from '../mail/outbound.js';
 import { ensureSystemFolders } from '../mail/mailstore.js';
+import {
+  saveGlobalAiConfig, globalAiAdminResponse, ensureGlobalReady, callGlobalOpenAI,
+  fetchModelsWithConfig, resolveEndpoint, failAi, TEST_TIMEOUT_MS,
+} from '../mail/ai-service.js';
+import { evaluateAiSpam, getAiAntispamStats } from '../mail/ai-antispam.js';
 
 const router = Router();
 // 所有 /admin 路由要求管理员角色（RBAC）
@@ -557,6 +562,82 @@ router.get('/admin/backup', (req, res) => {
     });
   } catch (err) {
     res.status(500).json({ error: '备份失败: ' + err.message });
+  }
+});
+
+// ---------- 全局 AI 助手配置与 AI 智能反垃圾 ----------
+router.get('/admin/ai/config', (req, res) => {
+  res.json({
+    config: globalAiAdminResponse(),
+    stats: getAiAntispamStats(),
+  });
+});
+
+router.put('/admin/ai/config', (req, res) => {
+  try {
+    const saved = saveGlobalAiConfig(req.body || {});
+    audit(req.user.id, req.user.address, 'admin.ai_config',
+      `全局 AI: ${saved.baseUrl || '(空)'} / ${saved.model || '(空)'} enabled=${saved.enabled ? 1 : 0} antispam=${saved.antispamEnabled ? 1 : 0} (${saved.antispamMode})`);
+    res.json({
+      ok: true,
+      config: globalAiAdminResponse(saved),
+      stats: getAiAntispamStats(),
+    });
+  } catch (err) {
+    failAi(res, err);
+  }
+});
+
+router.post('/admin/ai/test', async (req, res) => {
+  const startedAt = Date.now();
+  try {
+    const c = ensureGlobalReady({ allowDisabled: true });
+    const reply = await callGlobalOpenAI([
+      { role: 'user', content: 'Reply with exactly: OK' },
+    ], { temperature: 0, maxTokens: 256, timeoutMs: TEST_TIMEOUT_MS, allowDisabled: true });
+    res.json({
+      ok: true,
+      reply: String(reply).trim(),
+      endpoint: resolveEndpoint(c.baseUrl),
+      model: c.model,
+      latencyMs: Date.now() - startedAt,
+    });
+  } catch (err) {
+    const status = err.code === 'AI_NOT_CONFIGURED' ? 400 : 502;
+    res.status(status).json({ error: err.message, code: err.code || 'AI_UPSTREAM_ERROR' });
+  }
+});
+
+router.get('/admin/ai/models', async (req, res) => {
+  try {
+    const c = ensureGlobalReady({ allowDisabled: true });
+    const models = await fetchModelsWithConfig(c);
+    res.json({ models });
+  } catch (err) {
+    failAi(res, err);
+  }
+});
+
+router.post('/admin/ai/antispam-test', async (req, res) => {
+  const b = req.body || {};
+  const subject = String(b.subject || '').trim();
+  const text = String(b.text || '').trim();
+  if (!subject && !text) return res.status(400).json({ error: '请填写测试邮件的主题或正文' });
+  try {
+    const result = await evaluateAiSpam({
+      fromName: String(b.fromName || ''),
+      fromAddr: String(b.from || 'sender@example.com').trim(),
+      replyTo: String(b.replyTo || ''),
+      subject,
+      bodyText: text,
+      bodyHtml: '',
+      authResults: String(b.authResults || 'spf=none dkim=none dmarc=none'),
+      ruleScore: Number(b.ruleScore || 0),
+      ruleReasons: String(b.ruleReasons || ''),
+    }, { force: true });
+    res.json({ ok: true, result });
+  } catch (err) {
+    failAi(res, err);
   }
 });
 

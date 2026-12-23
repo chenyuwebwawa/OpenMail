@@ -2,6 +2,7 @@
 import { Router } from 'express';
 import { q } from '../db.js';
 import { normalizePattern, setSenderRule, spamThreshold } from '../mail/antispam.js';
+import { globalAiSummary } from '../mail/ai-service.js';
 import { config } from '../config.js';
 import { requireAuth, logAudit } from '../util/auth.js';
 import {
@@ -63,9 +64,15 @@ router.delete('/filters/:id', requireAuth(), (req, res) => {
 
 // ---------- 个人反垃圾设置 ----------
 router.get('/antispam', requireAuth(), (req, res) => {
-  const level = q.get('SELECT spam_level FROM users WHERE id = ?', req.user.id).spam_level;
+  const row = q.get('SELECT spam_level, ai_spam_enabled FROM users WHERE id = ?', req.user.id);
+  const g = globalAiSummary();
   res.json({
-    level, enabled: config.antispam.enabled,
+    level: row.spam_level,
+    aiSpamEnabled: row.ai_spam_enabled !== 0,
+    globalAiAntispam: g.antispamEnabled,
+    globalAiAntispamMode: g.antispamMode,
+    globalAiModel: g.model,
+    enabled: config.antispam.enabled,
     thresholds: Object.fromEntries(['strict', 'normal', 'relaxed'].map(k => [k, spamThreshold(k)])),
     blocked: q.all('SELECT * FROM blacklist WHERE user_id = ? ORDER BY id DESC', req.user.id),
     trusted: q.all('SELECT * FROM trusted_senders WHERE user_id = ? ORDER BY id DESC', req.user.id),
@@ -73,9 +80,17 @@ router.get('/antispam', requireAuth(), (req, res) => {
 });
 
 router.put('/antispam', requireAuth(), (req, res) => {
-  const level = req.body?.level;
-  if (!['strict', 'normal', 'relaxed'].includes(level)) return res.status(400).json({ error: '无效的过滤强度' });
-  q.run('UPDATE users SET spam_level = ? WHERE id = ?', level, req.user.id);
+  const b = req.body || {};
+  if (b.level !== undefined) {
+    if (!['strict', 'normal', 'relaxed'].includes(b.level)) return res.status(400).json({ error: '无效的过滤强度' });
+    q.run('UPDATE users SET spam_level = ? WHERE id = ?', b.level, req.user.id);
+  }
+  if (b.aiSpamEnabled !== undefined) {
+    q.run('UPDATE users SET ai_spam_enabled = ? WHERE id = ?', b.aiSpamEnabled ? 1 : 0, req.user.id);
+  }
+  if (b.level === undefined && b.aiSpamEnabled === undefined) {
+    return res.status(400).json({ error: '缺少要更新的反垃圾设置' });
+  }
   res.json({ ok: true });
 });
 

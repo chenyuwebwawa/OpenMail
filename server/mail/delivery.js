@@ -4,6 +4,8 @@ import { parseMessage } from './spool.js';
 import { persistAttachment } from './storage.js';
 import { authenticate } from 'mailauth';
 import { scoreMail } from './antispam.js';
+import { evaluateAiSpam, isAiAntispamActive } from './ai-antispam.js';
+import { getGlobalAiConfig } from './ai-service.js';
 import { extractSubscriptionMeta } from './subscriptions.js';
 import { q, now, audit } from '../db.js';
 import { config } from '../config.js';
@@ -66,6 +68,28 @@ function metaFromParsed(parsed, { sender, helo, scoreObj, authStr, size }) {
   };
 }
 
+function shouldRunAiAntispam(meta, validTargets) {
+  if (!validTargets.length || !isAiAntispamActive()) return false;
+  const addr = String(meta.fromAddr || '').trim().toLowerCase();
+  const domain = addr.slice(addr.lastIndexOf('@') + 1);
+  // 命中全局黑名单的发件人已确定拦截，无需再消耗 AI 调用
+  const globalBlocked = q.get('SELECT id FROM blacklist WHERE user_id IS NULL AND pattern IN (?, ?, ?)', addr, domain, '@' + domain);
+  if (globalBlocked) return false;
+
+  const cfg = getGlobalAiConfig();
+  const uniqueUserIds = [...new Set(validTargets.map(t => t.userId))];
+  for (const uid of uniqueUserIds) {
+    const u = q.get('SELECT ai_spam_enabled FROM users WHERE id = ?', uid);
+    if (!u || u.ai_spam_enabled === 0) continue;
+    if (cfg.antispamSkipTrusted && !meta.dmarcFailed) {
+      const trusted = q.get('SELECT id FROM trusted_senders WHERE user_id = ? AND pattern IN (?, ?)', uid, addr, domain);
+      if (trusted) continue;
+    }
+    return true;
+  }
+  return false;
+}
+
 /**
  * 处理一封入站邮件（SMTP MX）
  * @returns {Array} 每个收件人的投递结果
@@ -88,6 +112,22 @@ export async function processInbound({ sender, rcptTo, raw, rawPath, size = Buff
   // SMTP 的 DATA 只有一个响应。任意邮箱已满时整笔暂退，避免部分收件人静默丢信。
   if (recipients.some(({ target }) => target && quotaExceeded(target.userId, size))) {
     return { results: rcptTo.map(rcpt => ({ rcpt, ok: false, reason: 'mailbox full' })), meta, parsed, auth };
+  }
+  const validTargets = recipients.filter(r => r.target).map(r => r.target);
+  if (shouldRunAiAntispam(meta, validTargets)) {
+    const aiSpam = await evaluateAiSpam({
+      ...meta,
+      ruleScore: scoreObj.score,
+      ruleReasons: scoreObj.reasons,
+    });
+    if (aiSpam) {
+      meta.aiSpam = aiSpam;
+      meta.aiSpamInfo = JSON.stringify(aiSpam);
+      if (aiSpam.verdict === 'phishing' || aiSpam.verdict === 'spam' || aiSpam.scoreDelta > 0) {
+        audit(null, meta.fromAddr, 'ai.antispam',
+          `verdict=${aiSpam.verdict} conf=${aiSpam.confidence} delta=${aiSpam.scoreDelta >= 0 ? '+' : ''}${aiSpam.scoreDelta} reason="${aiSpam.reason}" subject="${meta.subject}"`, remoteIp);
+      }
+    }
   }
   const storedAtts = [];
   const first = recipients.find(r => r.target)?.target;
